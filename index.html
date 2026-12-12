@@ -14,6 +14,10 @@
     <script src="https://unpkg.com/@phosphor-icons/web"></script>
     <!-- Chart.js para gráficas del Dashboard -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase SDK (Compat para archivo único HTML) -->
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
     <script>
         tailwind.config = {
             theme: {
@@ -472,6 +476,340 @@
     };
 
     // =========================================================================
+    // 2B. MOTOR DE SINCRONIZACIÓN AUTOMÁTICA EN LA NUBE (FIREBASE)
+    // =========================================================================
+    const FIREBASE_CONFIG = {
+        apiKey: "AIzaSyCOUimwXA9e_4jc4EKdYeAXbzDRg3dqO2M",
+        authDomain: "minegociogt-e7eb5.firebaseapp.com",
+        projectId: "minegociogt-e7eb5",
+        storageBucket: "minegociogt-e7eb5.firebasestorage.app",
+        messagingSenderId: "608716289069",
+        appId: "1:608716289069:web:a5e8e93ebac932c02ff4a4"
+    };
+
+    function getOrCreateDeviceId() {
+        try {
+            let id = localStorage.getItem('minegocio_device_id');
+            if (!id) {
+                id = 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+                localStorage.setItem('minegocio_device_id', id);
+            }
+            return id;
+        } catch (err) {
+            return 'dev_' + Math.random().toString(36).slice(2, 10);
+        }
+    }
+
+    const CloudSync = {
+        app: null,
+        auth: null,
+        db: null,
+        user: null,
+        unsubscribe: null,
+        deviceId: getOrCreateDeviceId(),
+        status: 'disconnected', // disconnected | connecting | syncing | synced | error
+        lastSyncAt: null,
+        pushTimer: null,
+        isApplyingRemote: false,
+
+        init() {
+            try {
+                if (typeof firebase === 'undefined') {
+                    this.status = 'error';
+                    updateConnectionIndicator();
+                    return;
+                }
+                if (!firebase.apps.length) {
+                    this.app = firebase.initializeApp(FIREBASE_CONFIG);
+                } else {
+                    this.app = firebase.app();
+                }
+                this.auth = firebase.auth();
+                this.db = firebase.firestore();
+
+                this.auth.onAuthStateChanged((user) => {
+                    this.user = user;
+                    if (user) {
+                        this.status = 'connecting';
+                        updateConnectionIndicator();
+                        this.startListener();
+                    } else {
+                        this.stopListener();
+                        this.status = 'disconnected';
+                        updateConnectionIndicator();
+                    }
+                });
+            } catch (err) {
+                console.error('Error iniciando Firebase:', err);
+                this.status = 'error';
+                updateConnectionIndicator();
+            }
+        },
+
+        getDocRef() {
+            if (!this.db || !this.user) return null;
+            return this.db.collection('minegocio_data').doc(this.user.uid);
+        },
+
+        stopListener() {
+            if (this.unsubscribe) {
+                this.unsubscribe();
+                this.unsubscribe = null;
+            }
+        },
+
+        async applyRemotePayload(remote, showNotice = true) {
+            const parsed = JSON.parse(remote.payload);
+            if (!parsed || !Array.isArray(parsed.profiles)) return false;
+
+            this.isApplyingRemote = true;
+            state = migrateStateSchema(parsed);
+            state.isInitialSample = false;
+            await StorageDB.save(state);
+            this.isApplyingRemote = false;
+
+            if (ui.isLoggedIn && !state.users.some(u => u.id === ui.currentUserId)) {
+                ui.currentUserId = state.users[0] ? state.users[0].id : null;
+            }
+            if (ui.activeProfileId && !state.profiles.some(p => p.id === ui.activeProfileId)) {
+                ui.activeProfileId = null;
+            }
+
+            this.status = 'synced';
+            this.lastSyncAt = new Date().toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit' });
+            renderApp();
+            if (showNotice) {
+                showToast('Datos sincronizados desde la nube.', 'info');
+            }
+            return true;
+        },
+
+        startListener() {
+            this.stopListener();
+            const docRef = this.getDocRef();
+            if (!docRef) return;
+
+            let isFirstSnapshot = true;
+            this.unsubscribe = docRef.onSnapshot(async (snap) => {
+                if (!snap.exists) {
+                    isFirstSnapshot = false;
+                    await this.push(state, true);
+                    showToast('Datos locales subidos a la nube por primera vez.', 'success');
+                    return;
+                }
+
+                const remote = snap.data();
+                if (!remote || !remote.payload) return;
+
+                if (remote.deviceId === this.deviceId && remote.lastUpdated === state.lastUpdated) {
+                    isFirstSnapshot = false;
+                    this.status = 'synced';
+                    this.lastSyncAt = new Date().toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit' });
+                    updateConnectionIndicator();
+                    return;
+                }
+
+                const remoteTime = new Date(remote.lastUpdated || 0).getTime();
+                const localTime = new Date(state.lastUpdated || 0).getTime();
+
+                try {
+                    if (isFirstSnapshot) {
+                        isFirstSnapshot = false;
+                        if (state.isInitialSample || remoteTime >= localTime) {
+                            await this.applyRemotePayload(remote, true);
+                        } else {
+                            // Hay cambios locales más recientes (por ejemplo, hechos sin internet)
+                            await this.push(state, true);
+                            showToast('Cambios locales sincronizados con la nube.', 'success');
+                        }
+                    } else if (remote.deviceId !== this.deviceId) {
+                        await this.applyRemotePayload(remote, true);
+                    } else {
+                        this.status = 'synced';
+                        this.lastSyncAt = new Date().toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit' });
+                        updateConnectionIndicator();
+                    }
+                } catch (err) {
+                    console.error('Error procesando datos remotos:', err);
+                    this.status = 'error';
+                    updateConnectionIndicator();
+                }
+            }, (err) => {
+                console.error('Error en suscripción Firestore:', err);
+                this.status = 'error';
+                updateConnectionIndicator();
+                showToast('Sin permiso o error de red en Firestore. Revisa las reglas de seguridad.', 'error');
+            });
+        },
+
+        async pullNow() {
+            const docRef = this.getDocRef();
+            if (!docRef) return false;
+            try {
+                this.status = 'syncing';
+                updateConnectionIndicator();
+                const snap = await docRef.get();
+                if (!snap.exists || !snap.data() || !snap.data().payload) {
+                    this.status = 'synced';
+                    updateConnectionIndicator();
+                    showToast('Aún no hay datos guardados en la nube.', 'warning');
+                    return false;
+                }
+                await this.applyRemotePayload(snap.data(), true);
+                return true;
+            } catch (err) {
+                console.error('Error descargando desde Firestore:', err);
+                this.status = 'error';
+                updateConnectionIndicator();
+                showToast('No se pudo descargar desde la nube. Verifica tu conexión y reglas.', 'error');
+                return false;
+            }
+        },
+
+        push(dataToSave, immediate = false) {
+            if (!this.user || this.isApplyingRemote || !navigator.onLine) {
+                if (this.user && !navigator.onLine) ui.pendingSync = true;
+                return Promise.resolve(false);
+            }
+
+            const doWrite = async () => {
+                const docRef = this.getDocRef();
+                if (!docRef) return false;
+                try {
+                    this.status = 'syncing';
+                    updateConnectionIndicator();
+                    const payload = JSON.stringify(dataToSave);
+                    if (payload.length > 950000) {
+                        showToast('Aviso: el respaldo está cerca del límite de 1 MB de Firestore.', 'warning');
+                    }
+                    await docRef.set({
+                        payload,
+                        lastUpdated: dataToSave.lastUpdated || new Date().toISOString(),
+                        deviceId: this.deviceId
+                    });
+                    ui.pendingSync = false;
+                    this.status = 'synced';
+                    this.lastSyncAt = new Date().toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit' });
+                    updateConnectionIndicator();
+                    return true;
+                } catch (err) {
+                    console.error('Error guardando en Firestore:', err);
+                    ui.pendingSync = true;
+                    this.status = 'error';
+                    updateConnectionIndicator();
+                    showToast('No se pudo guardar en la nube. Verifica conexión y reglas de Firestore.', 'error');
+                    return false;
+                }
+            };
+
+            if (immediate) return doWrite();
+
+            clearTimeout(this.pushTimer);
+            this.pushTimer = setTimeout(doWrite, 400);
+            return Promise.resolve(true);
+        },
+
+        async signIn(email, password) {
+            if (!this.auth) throw new Error('Firebase no inicializado.');
+            return this.auth.signInWithEmailAndPassword(email, password);
+        },
+
+        async signOut() {
+            this.stopListener();
+            if (this.auth) await this.auth.signOut();
+            this.user = null;
+            this.status = 'disconnected';
+            updateConnectionIndicator();
+        }
+    };
+
+    function openCloudSyncModal() {
+        const connected = Boolean(CloudSync.user);
+        const html = connected ? `
+            <div class="space-y-4">
+                <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                        <i class="ph ph-cloud-check text-xl"></i>
+                    </div>
+                    <div class="min-w-0">
+                        <p class="text-xs font-bold text-emerald-800 uppercase">Sincronización Activa</p>
+                        <p class="text-sm font-bold text-slate-800 truncate">${esc(CloudSync.user.email)}</p>
+                        ${CloudSync.lastSyncAt ? `<p class="text-[11px] text-emerald-700">Última sincronización: ${esc(CloudSync.lastSyncAt)}</p>` : ''}
+                    </div>
+                </div>
+                <p class="text-xs text-slate-500">
+                    Todos los cambios que hagas en este dispositivo se sincronizan automáticamente en tiempo real con tus otros dispositivos conectados con el mismo correo.
+                </p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+                    <button onclick="CloudSync.push(state, true).then(ok => { if(ok) showToast('Datos subidos a la nube.', 'success'); })"
+                        class="py-2.5 px-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5">
+                        <i class="ph ph-cloud-arrow-up text-base"></i> Subir a la nube
+                    </button>
+                    <button onclick="CloudSync.pullNow().then(ok => { if(ok) closeModal(); })"
+                        class="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition flex items-center justify-center gap-1.5">
+                        <i class="ph ph-cloud-arrow-down text-base"></i> Descargar de la nube
+                    </button>
+                </div>
+                <div class="pt-2 border-t border-slate-100 flex justify-end">
+                    <button onclick="CloudSync.signOut().then(() => { closeModal(); showToast('Desconectado de la nube.', 'info'); })"
+                        class="py-2 px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition">
+                        Desconectar cuenta
+                    </button>
+                </div>
+            </div>
+        ` : `
+            <form id="cloud-login-form" class="space-y-4">
+                <p class="text-xs text-slate-500 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                    Inicia sesión con el <b>correo y contraseña</b> que creaste en <b>Firebase Authentication</b> para sincronizar automáticamente tu celular, tablet y computadora.
+                </p>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Correo de Firebase *</label>
+                    <input type="email" id="cloud-email" required placeholder="tu-correo@ejemplo.com"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña de Firebase *</label>
+                    <input type="password" id="cloud-pass" required placeholder="••••••••"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500">
+                </div>
+                <div id="cloud-err" class="hidden text-xs font-medium text-rose-600 bg-rose-50 px-3 py-2 rounded-xl border border-rose-100"></div>
+                <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100">Cancelar</button>
+                    <button type="submit" id="cloud-submit-btn" class="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-brand-600 hover:bg-brand-700 transition">
+                        Conectar Nube
+                    </button>
+                </div>
+            </form>
+        `;
+
+        openModal('Sincronización en la Nube (Firebase)', html, 'max-w-md');
+
+        const form = document.getElementById('cloud-login-form');
+        if (form) {
+            form.onsubmit = async (e) => {
+                e.preventDefault();
+                const btn = document.getElementById('cloud-submit-btn');
+                const errEl = document.getElementById('cloud-err');
+                errEl.classList.add('hidden');
+                btn.disabled = true;
+                btn.textContent = 'Conectando...';
+                try {
+                    const email = document.getElementById('cloud-email').value.trim();
+                    const pass = document.getElementById('cloud-pass').value;
+                    await CloudSync.signIn(email, pass);
+                    closeModal();
+                    showToast('¡Conectado a la nube! Sincronización automática activada.', 'success');
+                } catch (err) {
+                    errEl.textContent = 'No se pudo iniciar sesión. Verifica el correo, la contraseña y que Correo/contraseña esté activo en Firebase.';
+                    errEl.classList.remove('hidden');
+                    btn.disabled = false;
+                    btn.textContent = 'Conectar Nube';
+                }
+            };
+        }
+    }
+
+    // =========================================================================
     // 3. DATOS INICIALES POR DEFECTO (PLANTILLA PARA NUEVOS PERFILES)
     // =========================================================================
     function createEmptyBusinessData(sampleType = 'empty') {
@@ -695,7 +1033,8 @@
                     data: createEmptyBusinessData('fresas')
                 }
             ],
-            lastUpdated: new Date().toISOString()
+            lastUpdated: new Date().toISOString(),
+            isInitialSample: true
         };
     }
 
@@ -820,10 +1159,14 @@
 
     async function persistState(silent = false) {
         state.lastUpdated = new Date().toISOString();
+        state.isInitialSample = false;
         if (!navigator.onLine) {
             ui.pendingSync = true;
         }
         await StorageDB.save(state);
+        if (typeof CloudSync !== 'undefined' && CloudSync.user) {
+            CloudSync.push(state);
+        }
         if (!silent) {
             updateConnectionIndicator();
         }
@@ -1039,16 +1382,18 @@
                         </button>
                     </form>
 
-                    <div class="mt-6 pt-5 border-t border-slate-100 text-center">
-                        <div class="inline-flex items-center gap-1.5 text-xs ${ui.isOnline ? 'text-emerald-600' : 'text-amber-600'}">
-                            <span class="w-2 h-2 rounded-full ${ui.isOnline ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
-                            ${ui.isOnline ? 'Conectado · Guardado automático activo' : 'Modo sin internet · Guardado local activo'}
+                    <div class="mt-6 pt-5 border-t border-slate-100 text-center space-y-2.5">
+                        <div id="conn-badge" class="flex justify-center"></div>
+                        <div class="inline-flex items-center gap-1.5 text-[11px] ${ui.isOnline ? 'text-slate-500' : 'text-amber-600'}">
+                            <span class="w-1.5 h-1.5 rounded-full ${ui.isOnline ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
+                            ${ui.isOnline ? 'Guardado local y nube disponibles' : 'Modo sin internet · Guardado local activo'}
                         </div>
                     </div>
                 </div>
             </div>
         `;
 
+        updateConnectionIndicator();
         document.getElementById('login-form').onsubmit = (e) => {
             e.preventDefault();
             const u = document.getElementById('login-user').value.trim();
@@ -1731,21 +2076,33 @@
     function updateConnectionIndicator() {
         const el = document.getElementById('conn-badge');
         if (!el) return;
-        if (ui.isOnline) {
+        if (!ui.isOnline) {
             el.innerHTML = `
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-                    <span class="hidden sm:inline">En línea · Guardado automático</span>
-                    <span class="sm:hidden">En línea</span>
-                </span>
+                <button onclick="openCloudSyncModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200 transition">
+                    <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                    <span class="hidden sm:inline">Sin internet · Guardando local</span>
+                    <span class="sm:hidden">Offline</span>
+                </button>
+            `;
+            return;
+        }
+        if (typeof CloudSync !== 'undefined' && CloudSync.user) {
+            const syncing = CloudSync.status === 'syncing' || CloudSync.status === 'connecting';
+            const isErr = CloudSync.status === 'error';
+            el.innerHTML = `
+                <button onclick="openCloudSyncModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold ${isErr ? 'bg-rose-50 text-rose-700 border-rose-200' : syncing ? 'bg-brand-50 text-brand-700 border-brand-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'} border transition">
+                    <span class="w-2 h-2 rounded-full ${isErr ? 'bg-rose-500' : syncing ? 'bg-brand-500 animate-pulse' : 'bg-emerald-500'}"></span>
+                    <span class="hidden sm:inline">${isErr ? 'Error nube · Revisar' : syncing ? 'Sincronizando...' : 'Nube sincronizada'}</span>
+                    <span class="sm:hidden">${isErr ? 'Error' : syncing ? 'Sync...' : 'Nube'}</span>
+                </button>
             `;
         } else {
             el.innerHTML = `
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                    <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                    <span class="hidden sm:inline">Sin internet · Guardando localmente</span>
-                    <span class="sm:hidden">Offline</span>
-                </span>
+                <button onclick="openCloudSyncModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-brand-50 hover:text-brand-700 transition">
+                    <i class="ph ph-cloud-arrow-up text-sm"></i>
+                    <span class="hidden sm:inline">Conectar nube</span>
+                    <span class="sm:hidden">Nube</span>
+                </button>
             `;
         }
     }
@@ -5758,6 +6115,7 @@
         ui.isOnline = true;
         if (ui.pendingSync) {
             await persistState(true);
+            if (CloudSync.user) await CloudSync.push(state, true);
             ui.pendingSync = false;
             showToast('Conexión restaurada. Todo tu progreso está guardado y sincronizado.', 'success');
         }
@@ -5781,6 +6139,7 @@
             state = createInitialAppState();
             await StorageDB.save(state);
         }
+        CloudSync.init();
         renderApp();
     };
     </script>
