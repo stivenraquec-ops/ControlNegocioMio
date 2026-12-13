@@ -5733,17 +5733,31 @@
     // =========================================================================
     // 13. MÓDULO 5: COMPRAS A CUOTAS (TARJETAS Y SINCRONIZACIÓN CON SALIDAS)
     // =========================================================================
-    function renderInstallmentsModule() {
+    function centerNearestPendingCards(smooth = false) {
+        requestAnimationFrame(() => {
+            document.querySelectorAll('[data-cuotas-scroll]').forEach(strip => {
+                const pendingCard = strip.querySelector('[data-pending-card="true"]');
+                if (pendingCard) {
+                    const targetLeft = pendingCard.offsetLeft - (strip.clientWidth / 2) + (pendingCard.offsetWidth / 2);
+                    strip.scrollTo({
+                        left: Math.max(0, targetLeft),
+                        behavior: smooth ? 'smooth' : 'auto'
+                    });
+                }
+            });
+        });
+    }
+
+    function renderInstallmentsModule(smoothScroll = false) {
         const data = getData();
         if (!Array.isArray(data.installments)) data.installments = [];
         const container = document.getElementById('module-content');
 
-        const totalDeudaPendiente = data.installments.reduce((sum, inst) => {
-            return sum + inst.cuotas.filter(c => !c.pagada).reduce((s, c) => s + (Number(c.monto) || 0), 0);
-        }, 0);
+        const activeInstallments = data.installments.filter(inst => !(inst.cuotas.length > 0 && inst.cuotas.every(c => c.pagada)));
+        const completedInstallments = data.installments.filter(inst => inst.cuotas.length > 0 && inst.cuotas.every(c => c.pagada));
 
-        const totalPagadoActivo = data.installments.reduce((sum, inst) => {
-            return sum + inst.cuotas.filter(c => c.pagada && !c.esHistorialPrevio).reduce((s, c) => s + (Number(c.monto) || 0), 0);
+        const totalDeudaPendiente = activeInstallments.reduce((sum, inst) => {
+            return sum + inst.cuotas.filter(c => !c.pagada).reduce((s, c) => s + (Number(c.monto) || 0), 0);
         }, 0);
 
         container.innerHTML = `
@@ -5772,13 +5786,22 @@
                         <p class="text-sm font-semibold text-slate-600">No tienes compras a cuotas registradas</p>
                         <p class="text-xs mt-1">Registra compras en visacuotas o financiamientos con tarjeta para llevar su calendario de pagos.</p>
                     </div>
+                ` : activeInstallments.length === 0 ? `
+                    <div class="bg-emerald-50/70 rounded-3xl border border-emerald-200 p-8 text-center">
+                        <div class="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto mb-3">
+                            <i class="ph ph-check-circle text-2xl"></i>
+                        </div>
+                        <p class="text-sm font-bold text-emerald-900">¡Todas tus compras a cuotas están liquidadas!</p>
+                        <p class="text-xs text-emerald-700 mt-1">Puedes consultar el detalle de tus compras pagadas en el historial inferior.</p>
+                    </div>
                 ` : `
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                        ${data.installments.map(inst => {
+                        ${activeInstallments.map(inst => {
                             const paidCount = inst.cuotas.filter(c => c.pagada).length;
                             const paidAmount = inst.cuotas.filter(c => c.pagada).reduce((s, c) => s + (Number(c.monto) || 0), 0);
                             const pendingAmount = +(inst.montoTotal - paidAmount).toFixed(2);
                             const pct = inst.montoTotal > 0 ? Math.min(100, Math.round((paidAmount / inst.montoTotal) * 100)) : 0;
+                            const firstPendingIdx = inst.cuotas.findIndex(c => !c.pagada);
 
                             return `
                                 <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
@@ -5825,193 +5848,232 @@
                                         </div>
                                     </div>
 
-                                    <div class="p-4 divide-y divide-slate-100 max-h-72 overflow-y-auto">
-                                        ${inst.cuotas.map((c, idx) => `
-                                            <div class="py-2.5 flex items-center justify-between gap-3">
-                                                <div class="flex items-center gap-3">
-                                                    <input type="checkbox" ${c.pagada ? 'checked' : ''} onchange="toggleInstallmentCuota('${inst.id}', ${idx})"
-                                                        class="w-4 h-4 rounded text-purple-600 border-slate-300 focus:ring-purple-500 cursor-pointer">
-                                                    <div>
-                                                        <p class="text-xs font-bold ${c.pagada ? 'text-slate-500 line-through' : 'text-slate-800'}">
-                                                            Cuota ${c.numero} de ${inst.numCuotas} · ${formatQ(c.monto)}
-                                                        </p>
-                                                        <p class="text-[11px] text-slate-400">
-                                                            Programada: ${formatDateDisplay(c.fechaProgramada)}
-                                                            ${c.esHistorialPrevio ? ' · <span class="text-slate-500 font-semibold">Historial previo</span>' : ''}
-                                                            ${c.pagada && !c.esHistorialPrevio && c.fechaPagoReal ? ` · <span class="text-emerald-600 font-semibold">Pagada el ${formatDateDisplay(c.fechaPagoReal)}</span>` : ''}
+                                    <!-- Cuadro de Cuotas con Desplazamiento Horizontal -->
+                                    <div class="p-4">
+                                        <div class="flex items-center justify-between mb-2.5">
+                                            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                                                <i class="ph ph-arrows-left-right text-sm text-purple-600"></i>
+                                                Cuotas de la Compra (desliza horizontalmente)
+                                            </span>
+                                            <span class="text-[11px] font-semibold text-slate-500">${paidCount} de ${inst.numCuotas}</span>
+                                        </div>
+                                        <div data-cuotas-scroll="true" class="relative flex flex-row gap-3 overflow-x-auto pb-2 snap-x">
+                                            ${inst.cuotas.map((c, idx) => `
+                                                <div data-pending-card="${idx === firstPendingIdx ? 'true' : 'false'}"
+                                                    class="min-w-[205px] shrink-0 snap-center rounded-2xl border p-3.5 flex flex-col justify-between transition ${c.pagada ? 'bg-emerald-50/60 border-emerald-200' : idx === firstPendingIdx ? 'bg-white border-purple-300 ring-2 ring-purple-100 shadow-sm' : 'bg-slate-50/70 border-slate-200/80 hover:bg-white'}">
+                                                    <div class="flex items-start justify-between gap-2">
+                                                        <label class="flex items-center gap-2 cursor-pointer">
+                                                            <input type="checkbox" ${c.pagada ? 'checked' : ''} onchange="toggleInstallmentCuota('${inst.id}', ${idx})"
+                                                                class="w-4 h-4 rounded text-purple-600 border-slate-300 focus:ring-purple-500 cursor-pointer">
+                                                            <span class="text-xs font-extrabold ${c.pagada ? 'text-emerald-900' : 'text-slate-800'}">
+                                                                Cuota ${c.numero}/${inst.numCuotas}
+                                                            </span>
+                                                        </label>
+                                                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${c.pagada ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">
+                                                            ${c.pagada ? 'Pagada' : 'Pendiente'}
+                                                        </span>
+                                                    </div>
+
+                                                    <div class="my-2.5">
+                                                        <p class="text-base font-extrabold ${c.pagada ? 'text-emerald-700' : 'text-slate-800'}">
+                                                            ${formatQ(c.monto)}
                                                         </p>
                                                     </div>
+
+                                                    <div class="text-[11px] text-slate-500 space-y-0.5 border-t border-slate-200/60 pt-2">
+                                                        <p>Programada: <b class="text-slate-700">${formatDateDisplay(c.fechaProgramada)}</b></p>
+                                                        ${c.esHistorialPrevio
+                                                            ? `<p class="text-slate-500 font-semibold">Historial previo</p>`
+                                                            : c.pagada && c.fechaPagoReal
+                                                                ? `<p class="text-emerald-700 font-semibold">Pagada: ${formatDateDisplay(c.fechaPagoReal)}</p>`
+                                                                : `<p class="text-slate-400">Pendiente de pago</p>`}
+                                                    </div>
                                                 </div>
-                                                <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold ${c.pagada ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">
-                                                    ${c.pagada ? 'Pagada' : 'Pendiente'}
-                                                </span>
-                                            </div>
-                                        `).join('')}
+                                            `).join('')}
+                                        </div>
                                     </div>
                                 </div>
                             `;
                         }).join('')}
                     </div>
                 `}
+
+                <!-- Historial Inferior de Compras a Cuotas Completadas -->
+                <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+                    <div class="px-5 py-4 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                                <i class="ph ph-check-circle text-lg"></i>
+                            </div>
+                            <div>
+                                <h3 class="font-bold text-slate-800 text-sm">Historial de Compras Completadas</h3>
+                                <p class="text-[11px] text-slate-500">Presiona sobre una compra liquidada para consultar todo su historial de pagos.</p>
+                            </div>
+                        </div>
+                        <span class="px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            ${completedInstallments.length} completada(s)
+                        </span>
+                    </div>
+
+                    ${completedInstallments.length === 0 ? `
+                        <div class="p-8 text-center text-xs text-slate-400">
+                            Aún no hay compras a cuotas pagadas en su totalidad. Cuando completes todas las cuotas de una compra, pasará automáticamente aquí.
+                        </div>
+                    ` : `
+                        <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                            ${completedInstallments.map(inst => {
+                                const realDates = inst.cuotas.map(c => c.fechaPagoReal).filter(Boolean).sort();
+                                const lastPaidDate = realDates.length > 0 ? realDates[realDates.length - 1] : inst.fechaInicio;
+                                return `
+                                    <div onclick="openCompletedInstallmentModal('${inst.id}')"
+                                        class="p-4 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 hover:bg-emerald-50 cursor-pointer transition flex flex-col justify-between gap-3 group">
+                                        <div class="flex items-start justify-between gap-2">
+                                            <div class="min-w-0">
+                                                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-100 text-purple-800">
+                                                    <i class="ph ph-credit-card"></i> ${esc(inst.tarjeta)}
+                                                </span>
+                                                <h4 class="text-sm font-bold text-slate-800 mt-1.5 truncate group-hover:text-brand-700">${esc(inst.articulo)}</h4>
+                                            </div>
+                                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 shrink-0">
+                                                ✓ Liquidada
+                                            </span>
+                                        </div>
+                                        <div class="flex items-end justify-between text-xs pt-2 border-t border-emerald-200/60">
+                                            <div>
+                                                <span class="text-[11px] text-slate-500 block">${inst.numCuotas} cuota(s) · Fin: <b>${formatDateDisplay(lastPaidDate)}</b></span>
+                                            </div>
+                                            <strong class="text-base font-extrabold text-emerald-700">${formatQ(inst.montoTotal)}</strong>
+                                        </div>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    `}
+                </div>
             </div>
         `;
+
+        centerNearestPendingCards(smoothScroll);
     }
 
-    function openInstallmentFormModal(instId = null) {
-        if (instId) {
-            requireAuthAction('edit', 'Modificar compra a cuotas', () => renderInstallmentFormModalInner(instId));
-        } else {
-            renderInstallmentFormModalInner(null);
-        }
-    }
-
-    function renderInstallmentFormModalInner(instId = null) {
+    function openCompletedInstallmentModal(instId) {
         const data = getData();
-        const tarjetas = data.catalogs.tarjetas || [];
-        const inst = instId ? data.installments.find(x => x.id === instId) : null;
+        const inst = data.installments.find(i => i.id === instId);
+        if (!inst) return;
 
-        // Calcular cuotas previas para edición
-        const prevPaidCount = inst ? inst.cuotas.filter(c => c.pagada && c.esHistorialPrevio).length : 0;
-        const firstNewPaid = inst ? inst.cuotas.find(c => c.pagada && !c.esHistorialPrevio) : null;
-        const nextPending = inst ? inst.cuotas.find(c => !c.pagada) : null;
-        const defaultNextDate = firstNewPaid ? firstNewPaid.fechaProgramada : (nextPending ? nextPending.fechaProgramada : todayStr());
+        const realDates = inst.cuotas.map(c => c.fechaPagoReal).filter(Boolean).sort();
+        const lastPaidDate = realDates.length > 0 ? realDates[realDates.length - 1] : inst.fechaInicio;
 
         const html = `
-            <form id="installment-form" class="space-y-4">
+            <div class="space-y-5">
+                <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-600 text-white uppercase">
+                            <i class="ph ph-seal-check"></i> Compra 100% Liquidada
+                        </span>
+                        <h4 class="text-lg font-extrabold text-slate-800 mt-1">${esc(inst.articulo)}</h4>
+                        <p class="text-xs text-slate-600">Tarjeta: <b>${esc(inst.tarjeta)}</b> · Inicio: <b>${formatDateDisplay(inst.fechaInicio)}</b> · Liquidada: <b>${formatDateDisplay(lastPaidDate)}</b></p>
+                    </div>
+                    <div class="text-right">
+                        <span class="text-[11px] font-semibold text-emerald-700 block">Monto Total Pagado</span>
+                        <strong class="text-2xl font-extrabold text-emerald-800">${formatQ(inst.montoTotal)}</strong>
+                    </div>
+                </div>
+
                 <div>
-                    <label class="block text-xs font-semibold text-slate-600 mb-1">Artículo o Concepto de Compra *</label>
-                    <input type="text" id="inst-articulo" required value="${esc(inst ? inst.articulo : '')}" placeholder="Ej. Congelador Industrial / Licuadora Ninja"
-                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
-                </div>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Tarjeta Utilizada *</label>
-                        <select id="inst-tarjeta" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
-                            <option value="">Seleccionar tarjeta...</option>
-                            ${tarjetas.map(t => `<option value="${esc(t.name)}" ${inst && inst.tarjeta === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
-                        </select>
+                    <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Detalle de las ${inst.numCuotas} Cuotas Pagadas</h4>
+                    <div class="overflow-x-auto rounded-2xl border border-slate-200">
+                        <table class="w-full text-xs text-left">
+                            <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-200">
+                                <tr>
+                                    <th class="px-3.5 py-2.5">Cuota</th>
+                                    <th class="px-3.5 py-2.5">Fecha Programada</th>
+                                    <th class="px-3.5 py-2.5">Fecha Real de Pago</th>
+                                    <th class="px-3.5 py-2.5 text-right">Monto Pagado</th>
+                                    <th class="px-3.5 py-2.5 text-center">Estado</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                ${inst.cuotas.map((c, idx) => `
+                                    <tr class="hover:bg-slate-50/80">
+                                        <td class="px-3.5 py-2.5 font-bold text-slate-800">Cuota ${c.numero}/${inst.numCuotas}</td>
+                                        <td class="px-3.5 py-2.5 text-slate-600">${formatDateDisplay(c.fechaProgramada)}</td>
+                                        <td class="px-3.5 py-2.5 font-semibold text-emerald-700">
+                                            ${c.esHistorialPrevio ? 'Historial previo' : formatDateDisplay(c.fechaPagoReal)}
+                                        </td>
+                                        <td class="px-3.5 py-2.5 text-right font-bold text-slate-800">${formatQ(c.monto)}</td>
+                                        <td class="px-3.5 py-2.5 text-center">
+                                            <button type="button" onclick="closeModal(); toggleInstallmentCuota('${inst.id}', ${idx});"
+                                                title="Clic para desmarcar esta cuota (requiere contraseña)"
+                                                class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 hover:bg-amber-100 hover:text-amber-700 transition">
+                                                Pagada
+                                            </button>
+                                        </td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
                     </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha de Primera Cuota Activa *</label>
-                        <input type="date" id="inst-fecha" required value="${esc(defaultNextDate)}"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
-                    </div>
                 </div>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Total de Cuotas *</label>
-                        <input type="number" min="1" max="60" id="inst-num" required value="${inst ? inst.numCuotas : 6}" oninput="calcInstallmentPreview()"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Cuotas ya Pagadas (Historial)</label>
-                        <input type="number" min="0" max="59" id="inst-prev-paid" value="${prevPaidCount}" oninput="calcInstallmentPreview()"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Monto Total (Q) *</label>
-                        <input type="number" step="0.01" min="0.01" id="inst-total" required value="${inst ? inst.montoTotal : ''}" placeholder="0.00" oninput="calcInstallmentPreview()"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-brand-500 outline-none">
-                    </div>
+
+                <div class="flex justify-between items-center pt-3 border-t border-slate-100">
+                    <button type="button" onclick="closeModal(); deleteInstallment('${inst.id}');"
+                        class="px-4 py-2 rounded-xl text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 transition flex items-center gap-1.5">
+                        <i class="ph ph-trash"></i> Eliminar del Historial
+                    </button>
+                    <button type="button" onclick="closeModal()" class="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-brand-600 hover:bg-brand-700">
+                        Cerrar
+                    </button>
                 </div>
-                <div id="inst-preview-box" class="text-xs bg-brand-50 text-brand-800 px-4 py-3 rounded-xl border border-brand-100 space-y-1">
-                    <div>Cuota mensual estimada: <strong>Q 0.00</strong></div>
-                    <div class="text-[11px] text-brand-600">Las cuotas marcadas como historial previo NO se descontarán como salida nueva.</div>
-                </div>
-                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                    <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
-                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">${inst ? 'Guardar Cambios' : 'Registrar Compra a Cuotas'}</button>
-                </div>
-            </form>
+            </div>
         `;
-        openModal(inst ? 'Editar Compra a Cuotas' : 'Nueva Compra a Cuotas', html, 'max-w-lg');
-        calcInstallmentPreview();
+        openModal('Detalle de Compra Completada', html, 'max-w-2xl');
+    }
+    function recalculateRemainingInstallmentCuotas(inst) {
+        const paidTotal = inst.cuotas
+            .filter(c => c.pagada)
+            .reduce((s, c) => s + (Number(c.monto) || 0), 0);
+        const remainingTotal = Math.max(0, +(inst.montoTotal - paidTotal).toFixed(2));
+        const unpaidCuotas = inst.cuotas.filter(c => !c.pagada);
+        if (unpaidCuotas.length === 0) return;
 
-        document.getElementById('installment-form').onsubmit = async (e) => {
-            e.preventDefault();
-            const articulo = document.getElementById('inst-articulo').value.trim();
-            const tarjeta = document.getElementById('inst-tarjeta').value;
-            const fechaNextActive = document.getElementById('inst-fecha').value;
-            const numCuotas = parseInt(document.getElementById('inst-num').value, 10);
-            const prevPaid = parseInt(document.getElementById('inst-prev-paid').value, 10) || 0;
-            const montoTotal = +(parseFloat(document.getElementById('inst-total').value) || 0).toFixed(2);
-
-            if (!articulo || !tarjeta || !fechaNextActive || numCuotas < 1 || montoTotal <= 0) {
-                showToast('Completa todos los campos correctamente.', 'warning');
-                return;
-            }
-            if (prevPaid < 0 || prevPaid >= numCuotas) {
-                showToast('Las cuotas ya pagadas deben ser menores al total de cuotas.', 'warning');
-                return;
-            }
-
-            // Generar calendario exacto: cuotas previas (historial, monto 0 en salidas nuevas) y cuotas activas
-            const baseCuota = +(montoTotal / numCuotas).toFixed(2);
-            const cuotas = [];
-            let acumulado = 0;
-            const fechaInicioEstimada = addMonthsToDate(fechaNextActive, -prevPaid);
-
-            for (let i = 0; i < numCuotas; i++) {
-                const isLast = i === numCuotas - 1;
-                const monto = isLast ? +(montoTotal - acumulado).toFixed(2) : baseCuota;
-                acumulado = +(acumulado + monto).toFixed(2);
-
-                const isPrev = i < prevPaid;
-                const existing = inst && inst.cuotas[i] ? inst.cuotas[i] : null;
-                const fechaProg = isPrev
-                    ? addMonthsToDate(fechaNextActive, i - prevPaid)
-                    : addMonthsToDate(fechaNextActive, i - prevPaid);
-
-                cuotas.push({
-                    numero: i + 1,
-                    fechaProgramada: fechaProg,
-                    monto,
-                    pagada: isPrev ? true : (existing && !existing.esHistorialPrevio ? existing.pagada : false),
-                    esHistorialPrevio: isPrev,
-                    fechaPagoReal: isPrev ? '' : (existing && !existing.esHistorialPrevio ? existing.fechaPagoReal : '')
-                });
-            }
-
-            if (inst) {
-                inst.articulo = articulo;
-                inst.tarjeta = tarjeta;
-                inst.fechaInicio = fechaInicioEstimada;
-                inst.numCuotas = numCuotas;
-                inst.montoTotal = montoTotal;
-                inst.cuotas = cuotas;
-                logActivity('Compras a Cuotas', 'MODIFICAR', `Editó compra a cuotas "${articulo}" (${prevPaid} previas de ${numCuotas})`);
-                showToast('Compra a cuotas actualizada.', 'success');
+        const baseAmount = +(remainingTotal / unpaidCuotas.length).toFixed(2);
+        let distributed = 0;
+        unpaidCuotas.forEach((c, idx) => {
+            if (idx === unpaidCuotas.length - 1) {
+                c.monto = Math.max(0, +(remainingTotal - distributed).toFixed(2));
             } else {
-                data.installments.push({
-                    id: uid(),
-                    articulo,
-                    tarjeta,
-                    fechaInicio: fechaInicioEstimada,
-                    numCuotas,
-                    montoTotal,
-                    cuotas
-                });
-                logActivity('Compras a Cuotas', 'CREAR', `Registró compra a cuotas "${articulo}" por ${formatQ(montoTotal)} (${prevPaid} ya pagadas, ${numCuotas - prevPaid} pendientes)`);
-                showToast('Compra a cuotas registrada.', 'success');
+                c.monto = baseAmount;
+                distributed = +(distributed + baseAmount).toFixed(2);
             }
-            await persistState();
-            closeModal();
-            renderInstallmentsModule();
-        };
+        });
     }
 
-    function calcInstallmentPreview() {
-        const n = parseInt(document.getElementById('inst-num').value, 10) || 1;
-        const prev = parseInt(document.getElementById('inst-prev-paid').value, 10) || 0;
-        const tot = parseFloat(document.getElementById('inst-total').value) || 0;
-        const cuotaVal = n > 0 ? (tot / n) : 0;
-        const pendientes = Math.max(0, n - prev);
-        const box = document.getElementById('inst-preview-box');
-        if (box) {
-            box.innerHTML = `
-                <div>Cuota mensual estimada: <strong>${formatQ(cuotaVal)}</strong> · Pendientes por pagar: <strong>${pendientes} cuota(s) (${formatQ(cuotaVal * pendientes)})</strong></div>
-                <div class="text-[11px] text-brand-600">Las ${prev} cuota(s) de historial previo ya se marcan pagadas y NO restan dinero de tus ingresos actuales.</div>
+    function updateCuotaVariablePreview(remainingBeforeThis, otherPendingCount) {
+        const inp = document.getElementById('cuota-real-amount');
+        const preview = document.getElementById('cuota-readjust-preview');
+        if (!inp || !preview) return;
+
+        const val = parseFloat(inp.value) || 0;
+        if (val <= 0) {
+            preview.innerHTML = `<span class="text-rose-600 font-semibold">Ingresa un monto mayor a Q 0.00.</span>`;
+            return;
+        }
+        if (val > remainingBeforeThis + 0.001) {
+            preview.innerHTML = `<span class="text-rose-600 font-semibold">El monto supera el saldo pendiente de ${formatQ(remainingBeforeThis)}.</span>`;
+            return;
+        }
+        const newRemaining = Math.max(0, +(remainingBeforeThis - val).toFixed(2));
+        if (otherPendingCount > 0) {
+            const newPerCuota = +(newRemaining / otherPendingCount).toFixed(2);
+            preview.innerHTML = `
+                Saldo restante después de este pago: <b>${formatQ(newRemaining)}</b><br>
+                Reajuste automático para las <b>${otherPendingCount} cuota(s) pendiente(s)</b>: <strong class="text-purple-700">${formatQ(newPerCuota)} c/u</strong>
             `;
+        } else {
+            preview.innerHTML = newRemaining === 0
+                ? `<span class="text-emerald-700 font-semibold">Con este pago se liquida el 100% de la compra.</span>`
+                : `<span class="text-amber-700 font-semibold">Esta es la última cuota pendiente; debe cubrir los ${formatQ(remainingBeforeThis)} restantes.</span>`;
         }
     }
 
@@ -6022,17 +6084,32 @@
         const cuota = inst.cuotas[cuotaIdx];
 
         if (!cuota.pagada) {
-            // Confirmar fecha real de pago antes de registrar en Salidas
+            const alreadyPaid = inst.cuotas
+                .filter((c, i) => c.pagada && i !== cuotaIdx)
+                .reduce((s, c) => s + (Number(c.monto) || 0), 0);
+            const remainingBeforeThis = Math.max(0, +(inst.montoTotal - alreadyPaid).toFixed(2));
+            const otherPendingCount = inst.cuotas.filter((c, i) => !c.pagada && i !== cuotaIdx).length;
+
+            // Confirmar fecha real y monto variable de pago antes de registrar en Salidas
             const html = `
                 <form id="pay-cuota-form" class="space-y-4">
                     <p class="text-sm text-slate-600">
-                        Confirmar pago de <b>Cuota ${cuota.numero}/${inst.numCuotas}</b> de <b>${esc(inst.articulo)}</b> por <b>${formatQ(cuota.monto)}</b>.
+                        Registrar pago de <b>Cuota ${cuota.numero}/${inst.numCuotas}</b> de <b>${esc(inst.articulo)}</b> (Saldo pendiente: <b>${formatQ(remainingBeforeThis)}</b>).
                     </p>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha en que se realizó el pago *</label>
-                        <input type="date" id="cuota-real-date" required value="${todayStr()}"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha de pago *</label>
+                            <input type="date" id="cuota-real-date" required value="${todayStr()}"
+                                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-600 mb-1">Monto pagado (Q) *</label>
+                            <input type="number" step="0.01" min="0.01" max="${remainingBeforeThis}" id="cuota-real-amount" required value="${cuota.monto}"
+                                oninput="updateCuotaVariablePreview(${remainingBeforeThis}, ${otherPendingCount})"
+                                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-brand-500 outline-none">
+                        </div>
                     </div>
+                    <div id="cuota-readjust-preview" class="text-xs bg-purple-50 text-purple-900 p-3 rounded-xl border border-purple-100"></div>
                     <p class="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl">
                         Este pago aparecerá automáticamente en el cuadro de <b>Salidas</b> dentro del periodo correspondiente a esta fecha.
                     </p>
@@ -6043,17 +6120,37 @@
                 </form>
             `;
             openModal('Registrar Pago de Cuota', html, 'max-w-md');
+            updateCuotaVariablePreview(remainingBeforeThis, otherPendingCount);
 
             document.getElementById('pay-cuota-form').onsubmit = async (e) => {
                 e.preventDefault();
+                const paidAmount = +(parseFloat(document.getElementById('cuota-real-amount').value) || 0).toFixed(2);
+                if (paidAmount <= 0 || paidAmount > remainingBeforeThis + 0.001) {
+                    showToast(`Ingresa un monto válido entre Q 0.01 y ${formatQ(remainingBeforeThis)}.`, 'warning');
+                    return;
+                }
+                if (otherPendingCount === 0 && Math.abs(paidAmount - remainingBeforeThis) > 0.009) {
+                    showToast(`Al ser la última cuota pendiente, el monto debe ser ${formatQ(remainingBeforeThis)}.`, 'warning');
+                    return;
+                }
+
+                cuota.monto = paidAmount;
                 cuota.pagada = true;
                 cuota.esHistorialPrevio = false;
                 cuota.fechaPagoReal = document.getElementById('cuota-real-date').value;
+                recalculateRemainingInstallmentCuotas(inst);
+
+                const isNowCompleted = inst.cuotas.every(c => c.pagada);
                 logActivity('Compras a Cuotas', 'ESTADO', `Marcó pagada Cuota ${cuota.numero}/${inst.numCuotas} de "${inst.articulo}" (${formatQ(cuota.monto)})`);
                 await persistState();
                 closeModal();
-                showToast('Cuota marcada como pagada y enviada a Salidas.', 'success');
-                renderInstallmentsModule();
+                showToast(
+                    isNowCompleted
+                        ? `¡Compra "${inst.articulo}" liquidada al 100% y movida al historial!`
+                        : 'Cuota pagada, cuotas pendientes reajustadas y enviada a Salidas.',
+                    'success'
+                );
+                renderInstallmentsModule(true);
             };
         } else {
             // Desmarcar cuota requiere autorización con contraseña
@@ -6061,14 +6158,148 @@
                 cuota.pagada = false;
                 cuota.esHistorialPrevio = false;
                 cuota.fechaPagoReal = '';
+                recalculateRemainingInstallmentCuotas(inst);
                 logActivity('Compras a Cuotas', 'ESTADO', `Desmarcó pago de Cuota ${cuota.numero}/${inst.numCuotas} de "${inst.articulo}"`);
                 await persistState();
-                showToast('Cuota marcada como pendiente y retirada de Salidas.', 'info');
-                renderInstallmentsModule();
+                showToast('Cuota marcada como pendiente, cuotas reajustadas y retirada de Salidas.', 'info');
+                renderInstallmentsModule(true);
             });
             // Revertir visualmente el checkbox mientras se confirma contraseña
             renderInstallmentsModule();
         }
+    }
+
+    function openInstallmentFormModal(instId = null) {
+        if (instId) {
+            requireAuthAction('edit', 'Editar compra a cuotas', () => renderInstallmentFormModalInner(instId));
+        } else {
+            renderInstallmentFormModalInner(null);
+        }
+    }
+
+    function renderInstallmentFormModalInner(instId = null) {
+        const data = getData();
+        const inst = instId ? data.installments.find(i => i.id === instId) : null;
+        const tarjetas = data.catalogs.tarjetas || [];
+        const prevPaidDefault = inst ? inst.cuotas.filter(c => c.esHistorialPrevio).length : 0;
+
+        const html = `
+            <form id="installment-form" class="space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Artículo o Concepto *</label>
+                        <input type="text" id="inst-articulo" required value="${esc(inst ? inst.articulo : '')}" placeholder="Ej. Refrigeradora / Estufa Industrial"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Tarjeta *</label>
+                        <select id="inst-tarjeta" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
+                            <option value="">Seleccionar tarjeta...</option>
+                            ${tarjetas.map(t => `<option value="${esc(t.name)}" ${inst && inst.tarjeta === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha Primera Cuota *</label>
+                        <input type="date" id="inst-fecha" required value="${esc(inst ? inst.fechaInicio : todayStr())}"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Total de Cuotas *</label>
+                        <input type="number" min="1" max="60" id="inst-num" required value="${inst ? inst.numCuotas : 6}" oninput="calcInstallmentPreview()"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Monto Total (Q) *</label>
+                        <input type="number" step="0.01" min="0.01" id="inst-monto" required value="${inst ? inst.montoTotal : ''}" placeholder="0.00" oninput="calcInstallmentPreview()"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-brand-500 outline-none">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Cuotas ya pagadas antes de registrar aquí (historial previo)</label>
+                    <input type="number" min="0" max="59" id="inst-prev-paid" value="${prevPaidDefault}" oninput="calcInstallmentPreview()"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                    <p class="text-[11px] text-slate-400 mt-1">Las cuotas previas se marcarán como pagadas sin descontarse nuevamente de tus salidas actuales.</p>
+                </div>
+                <div id="inst-preview-box" class="text-xs bg-purple-50 text-purple-900 px-4 py-3 rounded-xl border border-purple-100">
+                    Cuota mensual estimada: <strong>Q 0.00</strong>
+                </div>
+                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                    <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
+                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">${inst ? 'Guardar Cambios' : 'Registrar Compra'}</button>
+                </div>
+            </form>
+        `;
+        openModal(inst ? 'Editar Compra a Cuotas' : 'Nueva Compra a Cuotas', html, 'max-w-lg');
+        calcInstallmentPreview();
+
+        document.getElementById('installment-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const articulo = document.getElementById('inst-articulo').value.trim();
+            const tarjeta = document.getElementById('inst-tarjeta').value;
+            const fechaInicio = document.getElementById('inst-fecha').value;
+            const numCuotas = parseInt(document.getElementById('inst-num').value, 10);
+            const montoTotal = +(parseFloat(document.getElementById('inst-monto').value) || 0).toFixed(2);
+            const prevPaid = Math.min(numCuotas, Math.max(0, parseInt(document.getElementById('inst-prev-paid').value, 10) || 0));
+
+            if (!articulo || !tarjeta || !fechaInicio || numCuotas < 1 || montoTotal <= 0) {
+                showToast('Completa todos los campos correctamente.', 'warning');
+                return;
+            }
+
+            const baseCuota = +(montoTotal / numCuotas).toFixed(2);
+            const cuotas = [];
+            let acum = 0;
+            for (let i = 0; i < numCuotas; i++) {
+                const isLast = i === numCuotas - 1;
+                const monto = isLast ? +(montoTotal - acum).toFixed(2) : baseCuota;
+                acum = +(acum + monto).toFixed(2);
+                const existing = inst && inst.cuotas[i] ? inst.cuotas[i] : null;
+                const isPrev = i < prevPaid;
+
+                cuotas.push({
+                    numero: i + 1,
+                    fechaProgramada: addMonthsToDate(fechaInicio, i),
+                    monto: existing && existing.pagada && !isPrev ? existing.monto : monto,
+                    pagada: isPrev ? true : (existing && !existing.esHistorialPrevio ? existing.pagada : false),
+                    esHistorialPrevio: isPrev,
+                    fechaPagoReal: isPrev ? '' : (existing && !existing.esHistorialPrevio ? existing.fechaPagoReal : '')
+                });
+            }
+
+            const updatedObj = {
+                id: inst ? inst.id : uid(),
+                articulo,
+                tarjeta,
+                fechaInicio,
+                numCuotas,
+                montoTotal,
+                cuotas
+            };
+            recalculateRemainingInstallmentCuotas(updatedObj);
+
+            if (inst) {
+                Object.assign(inst, updatedObj);
+                logActivity('Compras a Cuotas', 'MODIFICAR', `Editó compra a cuotas "${articulo}" por ${formatQ(montoTotal)}`);
+                showToast('Compra a cuotas actualizada.', 'success');
+            } else {
+                data.installments.push(updatedObj);
+                logActivity('Compras a Cuotas', 'CREAR', `Registró compra a cuotas "${articulo}" (${numCuotas} cuotas, ${formatQ(montoTotal)})`);
+                showToast('Compra a cuotas registrada.', 'success');
+            }
+            await persistState();
+            closeModal();
+            renderInstallmentsModule();
+        };
+    }
+
+    function calcInstallmentPreview() {
+        const n = parseInt(document.getElementById('inst-num')?.value, 10) || 1;
+        const tot = parseFloat(document.getElementById('inst-monto')?.value) || 0;
+        const val = n > 0 ? (tot / n) : 0;
+        const box = document.getElementById('inst-preview-box');
+        if (box) box.innerHTML = `Cuota mensual estimada: <strong>${formatQ(val)}</strong> (${n} cuota(s))`;
     }
 
     function deleteInstallment(instId) {
@@ -6078,7 +6309,7 @@
         requireAuthAction('delete', `Eliminar compra a cuotas "${inst.articulo}" (${formatQ(inst.montoTotal)})`, () => {
             showConfirm({
                 title: 'Eliminar Compra a Cuotas',
-                message: '¿Estás seguro de eliminar esta compra a cuotas y todas sus cuotas asociadas?',
+                message: `¿Deseas eliminar <b>${esc(inst.articulo)}</b> y su calendario de cuotas?`,
                 confirmText: 'Eliminar',
                 danger: true,
                 onConfirm: async () => {
@@ -6095,26 +6326,30 @@
     // =========================================================================
     // 13B. MÓDULO 6: METAS Y PROYECCIONES (PROYECTOS Y RESERVA DE FONDOS)
     // =========================================================================
-    function renderGoalsModule() {
+    function renderGoalsModule(smoothScroll = false) {
         const data = getData();
         if (!Array.isArray(data.goals)) data.goals = [];
         const container = document.getElementById('module-content');
 
+        const activeGoals = data.goals.filter(g => !(g.aportes.length > 0 && g.aportes.every(a => a.recolectado)));
+        const completedGoals = data.goals.filter(g => g.aportes.length > 0 && g.aportes.every(a => a.recolectado));
+
+        const totalMetaGlobal = data.goals.reduce((sum, g) => sum + (Number(g.montoMeta) || 0), 0);
         const totalRecolectadoGlobal = data.goals.reduce((sum, g) => {
-            return sum + g.aportes.filter(a => a.recolectado).reduce((s, a) => s + a.monto, 0);
+            return sum + g.aportes.filter(a => a.recolectado).reduce((s, a) => s + (Number(a.monto) || 0), 0);
         }, 0);
-        const totalPendienteGlobal = +(totalMetaGlobal - totalRecolectadoGlobal).toFixed(2);
+        const globalPct = totalMetaGlobal > 0 ? Math.min(100, Math.round((totalRecolectadoGlobal / totalMetaGlobal) * 100)) : 0;
 
         container.innerHTML = `
             <div class="space-y-6">
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
-                        <h2 class="text-xl font-bold text-slate-800">Metas y Proyecciones de Proyectos</h2>
-                        <p class="text-xs text-slate-500">Cada cuota recolectada se descuenta automáticamente de tu dinero físico disponible en Ingresos y Salidas.</p>
+                        <h2 class="text-xl font-bold text-slate-800">Metas y Proyecciones de Inversión</h2>
+                        <p class="text-xs text-slate-500">Cada aporte apartado se descuenta automáticamente de tu flujo neto disponible en <b>Ingresos y Salidas</b>.</p>
                     </div>
-                    <div class="flex items-center gap-3">
+                    <div class="flex flex-wrap items-center gap-3">
                         <div class="px-4 py-2 rounded-2xl bg-teal-50 border border-teal-100 text-right">
-                            <span class="text-[10px] font-bold uppercase text-teal-700 block">Fondo Recolectado Total</span>
+                            <span class="text-[10px] font-bold uppercase text-teal-700 block">Fondo Apartado (${globalPct}%)</span>
                             <strong class="text-base font-extrabold text-teal-900">${formatQ(totalRecolectadoGlobal)}</strong>
                         </div>
                         <button onclick="openGoalFormModal()"
@@ -6128,27 +6363,36 @@
                 ${data.goals.length === 0 ? `
                     <div class="bg-white rounded-3xl border border-slate-200/80 p-12 text-center text-slate-400">
                         <i class="ph ph-target text-5xl mb-3"></i>
-                        <p class="text-sm font-semibold text-slate-600">Aún no tienes metas ni proyectos creados</p>
-                        <p class="text-xs mt-1">Crea una meta (ej. Comprar carrito nuevo, remodelación o equipo) y divide su recolección en aportes periódicos.</p>
+                        <p class="text-sm font-semibold text-slate-600">Aún no has creado metas o proyectos de ahorro</p>
+                        <p class="text-xs mt-1">Crea una meta para planificar compras de equipo, remodelaciones o reservas de capital.</p>
+                    </div>
+                ` : activeGoals.length === 0 ? `
+                    <div class="bg-teal-50/70 rounded-3xl border border-teal-200 p-8 text-center">
+                        <div class="w-12 h-12 rounded-2xl bg-teal-600 text-white flex items-center justify-center mx-auto mb-3">
+                            <i class="ph ph-trophy text-2xl"></i>
+                        </div>
+                        <p class="text-sm font-bold text-teal-900">¡Felicidades! Has completado todas tus metas y proyecciones actuales.</p>
+                        <p class="text-xs text-teal-700 mt-1">Revisa los detalles de tus metas alcanzadas en el historial inferior o crea una nueva meta.</p>
                     </div>
                 ` : `
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                        ${data.goals.map(goal => {
-                            const recCount = goal.aportes.filter(a => a.recolectado).length;
-                            const totalRec = goal.aportes.filter(a => a.recolectado).reduce((s, a) => s + a.monto, 0);
-                            const falta = +(goal.montoMeta - totalRec).toFixed(2);
-                            const pct = Math.min(100, Math.round((totalRec / goal.montoMeta) * 100));
+                        ${activeGoals.map(goal => {
+                            const collectedCount = goal.aportes.filter(a => a.recolectado).length;
+                            const collectedAmount = goal.aportes.filter(a => a.recolectado).reduce((s, a) => s + (Number(a.monto) || 0), 0);
+                            const pendingAmount = Math.max(0, +(goal.montoMeta - collectedAmount).toFixed(2));
+                            const pct = goal.montoMeta > 0 ? Math.min(100, Math.round((collectedAmount / goal.montoMeta) * 100)) : 0;
+                            const firstPendingIdx = goal.aportes.findIndex(a => !a.recolectado);
 
                             return `
                                 <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
-                                    <div class="p-5 border-b border-slate-100 bg-teal-50/40">
+                                    <div class="p-5 border-b border-slate-100 bg-teal-50/30">
                                         <div class="flex items-start justify-between gap-3">
                                             <div>
                                                 <div class="flex items-center gap-2">
                                                     <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-teal-100 text-teal-800">
-                                                        <i class="ph ph-flag-checkered"></i> ${pct}% Completado
+                                                        <i class="ph ph-target"></i> Meta
                                                     </span>
-                                                    <span class="text-xs text-slate-400">Inicio: ${formatDateDisplay(goal.fechaInicio)}</span>
+                                                    <span class="text-xs text-slate-400">${collectedCount}/${goal.numAportes} aportes</span>
                                                 </div>
                                                 <h3 class="text-base font-bold text-slate-800 mt-1.5">${esc(goal.nombre)}</h3>
                                                 ${goal.descripcion ? `<p class="text-xs text-slate-500 mt-0.5">${esc(goal.descripcion)}</p>` : ''}
@@ -6165,16 +6409,16 @@
 
                                         <div class="grid grid-cols-3 gap-2 mt-4 text-xs">
                                             <div class="bg-white p-2.5 rounded-xl border border-slate-100">
-                                                <span class="text-slate-400 block text-[10px]">Meta Total</span>
+                                                <span class="text-slate-400 block text-[10px]">Objetivo Total</span>
                                                 <strong class="text-slate-800">${formatQ(goal.montoMeta)}</strong>
                                             </div>
                                             <div class="bg-white p-2.5 rounded-xl border border-slate-100">
-                                                <span class="text-slate-400 block text-[10px]">Recolectado (${recCount}/${goal.numAportes})</span>
-                                                <strong class="text-teal-700">${formatQ(totalRec)}</strong>
+                                                <span class="text-slate-400 block text-[10px]">Apartado (${pct}%)</span>
+                                                <strong class="text-teal-700">${formatQ(collectedAmount)}</strong>
                                             </div>
                                             <div class="bg-white p-2.5 rounded-xl border border-slate-100">
                                                 <span class="text-slate-400 block text-[10px]">Por Recolectar</span>
-                                                <strong class="text-amber-600">${formatQ(falta)}</strong>
+                                                <strong class="text-amber-600">${formatQ(pendingAmount)}</strong>
                                             </div>
                                         </div>
 
@@ -6185,139 +6429,18 @@
                                         </div>
                                     </div>
 
-                                    <!-- Lista de Aportes -->
-                                    <div class="p-4 divide-y divide-slate-100 max-h-72 overflow-y-auto">
-                                        ${goal.aportes.map((ap, idx) => `
-                                            <div class="py-2.5 flex items-center justify-between gap-3">
-                                                <div class="flex items-center gap-3">
-                                                    <input type="checkbox" ${ap.recolectado ? 'checked' : ''} onchange="toggleGoalAporte('${goal.id}', ${idx})"
-                                                        class="w-4 h-4 rounded text-teal-600 border-slate-300 focus:ring-teal-500 cursor-pointer">
-                                                    <div>
-                                                        <p class="text-xs font-bold ${ap.recolectado ? 'text-teal-800' : 'text-slate-800'}">
-                                                            Aporte ${ap.numero} de ${goal.numAportes} · ${formatQ(ap.monto)}
-                                                        </p>
-                                                        <p class="text-[11px] text-slate-400">
-                                                            Sugerida: ${formatDateDisplay(ap.fechaProgramada)}
-                                                            ${ap.recolectado ? ` · <span class="text-teal-600 font-semibold">Apartado el ${formatDateDisplay(ap.fechaReal)}</span>` : ''}
-                                                        </p>
-                                                    </div>
-                                                </div>
-                                                <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold ${ap.recolectado ? 'bg-teal-100 text-teal-800' : 'bg-slate-100 text-slate-600'}">
-                                                    ${ap.recolectado ? 'Recolectado' : 'Pendiente'}
-                                                </span>
-                                            </div>
-                                        `).join('')}
-                                    </div>
-                                </div>
-                            `;
-                        }).join('')}
-                    </div>
-                `}
-            </div>
-        `;
-    }
-
-    function renderGoalsModule() {
-        const data = getData();
-        if (!Array.isArray(data.goals)) data.goals = [];
-        const container = document.getElementById('module-content');
-
-        const totalRecolectadoGlobal = data.goals.reduce((sum, g) => {
-            return sum + g.aportes.filter(a => a.recolectado).reduce((s, a) => s + a.monto, 0);
-        }, 0);
-
-        container.innerHTML = `
-            <div class="space-y-6">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                        <h2 class="text-xl font-bold text-slate-800">Metas y Proyecciones de Proyectos</h2>
-                        <p class="text-xs text-slate-500">Cada cuota recolectada se descuenta automáticamente de tu dinero físico disponible en Ingresos y Salidas.</p>
-                    </div>
-                    <div class="flex items-center gap-3">
-                        <div class="px-4 py-2 rounded-2xl bg-teal-50 border border-teal-100 text-right">
-                            <span class="text-[10px] font-bold uppercase text-teal-700 block">Fondo Recolectado Total</span>
-                            <strong class="text-base font-extrabold text-teal-900">${formatQ(totalRecolectadoGlobal)}</strong>
-                        </div>
-                        <button onclick="openGoalFormModal()"
-                            class="px-5 py-2.5 rounded-2xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold shadow-md shadow-teal-200 transition flex items-center gap-2">
-                            <i class="ph ph-plus-circle text-lg"></i>
-                            <span>Nueva Meta / Proyecto</span>
-                        </button>
-                    </div>
-                </div>
-
-                ${data.goals.length === 0 ? `
-                    <div class="bg-white rounded-3xl border border-slate-200/80 p-12 text-center text-slate-400">
-                        <i class="ph ph-target text-5xl mb-3"></i>
-                        <p class="text-sm font-semibold text-slate-600">Aún no tienes metas ni proyectos creados</p>
-                        <p class="text-xs mt-1">Crea una meta (ej. Comprar carrito nuevo, remodelación o equipo) y divide su recolección en aportes periódicos.</p>
-                    </div>
-                ` : `
-                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                        ${data.goals.map(goal => {
-                            const recCount = goal.aportes.filter(a => a.recolectado).length;
-                            const totalRec = goal.aportes.filter(a => a.recolectado).reduce((s, a) => s + a.monto, 0);
-                            const falta = +(goal.montoMeta - totalRec).toFixed(2);
-                            const pct = Math.min(100, Math.round((totalRec / goal.montoMeta) * 100));
-
-                            return `
-                                <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
-                                    <div class="p-5 border-b border-slate-100 bg-teal-50/40">
-                                        <div class="flex items-start justify-between gap-3">
-                                            <div>
-                                                <div class="flex items-center gap-2">
-                                                    <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-teal-100 text-teal-800">
-                                                        <i class="ph ph-flag-checkered"></i> ${pct}% Completado
-                                                    </span>
-                                                    <span class="text-xs text-slate-400">Inicio: ${formatDateDisplay(goal.fechaInicio)}</span>
-                                                </div>
-                                                <h3 class="text-base font-bold text-slate-800 mt-1.5">${esc(goal.nombre)}</h3>
-                                                ${goal.descripcion ? `<p class="text-xs text-slate-500 mt-0.5">${esc(goal.descripcion)}</p>` : ''}
-                                            </div>
-                                            <div class="flex items-center gap-1">
-                                                <button onclick="openGoalFormModal('${goal.id}')" class="p-1.5 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50" title="Editar meta">
-                                                    <i class="ph ph-pencil-simple text-base"></i>
-                                                </button>
-                                                <button onclick="deleteGoal('${goal.id}')" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="Eliminar meta">
-                                                    <i class="ph ph-trash text-base"></i>
-                                                </button>
-                                            </div>
-                                        </div>
-
-                                        <div class="grid grid-cols-3 gap-2 mt-4 text-xs">
-                                            <div class="bg-white p-2.5 rounded-xl border border-slate-100">
-                                                <span class="text-slate-400 block text-[10px]">Meta Total</span>
-                                                <strong class="text-slate-800">${formatQ(goal.montoMeta)}</strong>
-                                            </div>
-                                            <div class="bg-white p-2.5 rounded-xl border border-slate-100">
-                                                <span class="text-slate-400 block text-[10px]">Recolectado (${recCount}/${goal.numAportes})</span>
-                                                <strong class="text-teal-700">${formatQ(totalRec)}</strong>
-                                            </div>
-                                            <div class="bg-white p-2.5 rounded-xl border border-slate-100">
-                                                <span class="text-slate-400 block text-[10px]">Por Recolectar</span>
-                                                <strong class="text-amber-600">${formatQ(falta)}</strong>
-                                            </div>
-                                        </div>
-
-                                        <div class="mt-3">
-                                            <div class="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
-                                                <div class="h-full bg-teal-600 rounded-full transition-all" style="width: ${pct}%"></div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <!-- Cuadro de Aportes con Desplazamiento Horizontal -->
                                     <div class="p-4">
                                         <div class="flex items-center justify-between mb-2.5">
                                             <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
                                                 <i class="ph ph-arrows-left-right text-sm text-teal-600"></i>
-                                                Aportes de la Meta (desliza horizontalmente)
+                                                Aportes Programados (desliza horizontalmente)
                                             </span>
-                                            <span class="text-[11px] font-semibold text-slate-500">${recCount} de ${goal.numAportes}</span>
+                                            <span class="text-[11px] font-semibold text-slate-500">${collectedCount} de ${goal.numAportes}</span>
                                         </div>
-                                        <div class="flex flex-row gap-3 overflow-x-auto pb-2 snap-x">
+                                        <div data-cuotas-scroll="true" class="relative flex flex-row gap-3 overflow-x-auto pb-2 snap-x">
                                             ${goal.aportes.map((ap, idx) => `
-                                                <div class="min-w-[205px] shrink-0 snap-start rounded-2xl border p-3.5 flex flex-col justify-between transition ${ap.recolectado ? 'bg-teal-50/70 border-teal-200' : 'bg-slate-50/70 border-slate-200/80 hover:bg-white'}">
+                                                <div data-pending-card="${idx === firstPendingIdx ? 'true' : 'false'}"
+                                                    class="min-w-[205px] shrink-0 snap-center rounded-2xl border p-3.5 flex flex-col justify-between transition ${ap.recolectado ? 'bg-teal-50/60 border-teal-200' : idx === firstPendingIdx ? 'bg-white border-teal-300 ring-2 ring-teal-100 shadow-sm' : 'bg-slate-50/70 border-slate-200/80 hover:bg-white'}">
                                                     <div class="flex items-start justify-between gap-2">
                                                         <label class="flex items-center gap-2 cursor-pointer">
                                                             <input type="checkbox" ${ap.recolectado ? 'checked' : ''} onchange="toggleGoalAporte('${goal.id}', ${idx})"
@@ -6326,8 +6449,8 @@
                                                                 Aporte ${ap.numero}/${goal.numAportes}
                                                             </span>
                                                         </label>
-                                                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${ap.recolectado ? 'bg-teal-100 text-teal-800' : 'bg-slate-200/80 text-slate-600'}">
-                                                            ${ap.recolectado ? 'Recolectado' : 'Pendiente'}
+                                                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${ap.recolectado ? 'bg-teal-100 text-teal-700' : 'bg-amber-100 text-amber-700'}">
+                                                            ${ap.recolectado ? 'Apartado' : 'Pendiente'}
                                                         </span>
                                                     </div>
 
@@ -6338,10 +6461,10 @@
                                                     </div>
 
                                                     <div class="text-[11px] text-slate-500 space-y-0.5 border-t border-slate-200/60 pt-2">
-                                                        <p>Sugerida: <b class="text-slate-700">${formatDateDisplay(ap.fechaProgramada)}</b></p>
-                                                        ${ap.recolectado
+                                                        <p>Programado: <b class="text-slate-700">${formatDateDisplay(ap.fechaProgramada)}</b></p>
+                                                        ${ap.recolectado && ap.fechaReal
                                                             ? `<p class="text-teal-700 font-semibold">Apartado: ${formatDateDisplay(ap.fechaReal)}</p>`
-                                                            : `<p class="text-slate-400">Sin apartar aún</p>`}
+                                                            : `<p class="text-slate-400">Pendiente de apartar</p>`}
                                                     </div>
                                                 </div>
                                             `).join('')}
@@ -6352,13 +6475,142 @@
                         }).join('')}
                     </div>
                 `}
+
+                <!-- Historial Inferior de Metas y Proyecciones Completadas -->
+                <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+                    <div class="px-5 py-4 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-8 h-8 rounded-xl bg-teal-600 text-white flex items-center justify-center">
+                                <i class="ph ph-trophy text-lg"></i>
+                            </div>
+                            <div>
+                                <h3 class="font-bold text-slate-800 text-sm">Historial de Metas y Proyecciones Completadas</h3>
+                                <p class="text-[11px] text-slate-500">Presiona sobre una meta completada para ver el detalle de todos sus aportes.</p>
+                            </div>
+                        </div>
+                        <span class="px-3 py-1 rounded-full text-xs font-bold bg-teal-50 text-teal-700 border border-teal-200">
+                            ${completedGoals.length} alcanzada(s)
+                        </span>
+                    </div>
+
+                    ${completedGoals.length === 0 ? `
+                        <div class="p-8 text-center text-xs text-slate-400">
+                            Aún no hay metas completadas al 100%. Cuando apartes el último aporte de una meta, aparecerá automáticamente aquí.
+                        </div>
+                    ` : `
+                        <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                            ${completedGoals.map(goal => {
+                                const realDates = goal.aportes.map(a => a.fechaReal).filter(Boolean).sort();
+                                const completedDate = realDates.length > 0 ? realDates[realDates.length - 1] : goal.fechaInicio;
+                                return `
+                                    <div onclick="openCompletedGoalModal('${goal.id}')"
+                                        class="p-4 rounded-2xl border border-teal-200/80 bg-teal-50/40 hover:bg-teal-50 cursor-pointer transition flex flex-col justify-between gap-3 group">
+                                        <div class="flex items-start justify-between gap-2">
+                                            <div class="min-w-0">
+                                                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-teal-100 text-teal-800">
+                                                    <i class="ph ph-target"></i> Meta Alcanzada
+                                                </span>
+                                                <h4 class="text-sm font-bold text-slate-800 mt-1.5 truncate group-hover:text-teal-700">${esc(goal.nombre)}</h4>
+                                                ${goal.descripcion ? `<p class="text-[11px] text-slate-500 truncate mt-0.5">${esc(goal.descripcion)}</p>` : ''}
+                                            </div>
+                                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-100 text-teal-700 shrink-0">
+                                                ✓ 100%
+                                            </span>
+                                        </div>
+                                        <div class="flex items-end justify-between text-xs pt-2 border-t border-teal-200/60">
+                                            <div>
+                                                <span class="text-[11px] text-slate-500 block">${goal.numAportes} aporte(s) · Cumplida: <b>${formatDateDisplay(completedDate)}</b></span>
+                                            </div>
+                                            <strong class="text-base font-extrabold text-teal-700">${formatQ(goal.montoMeta)}</strong>
+                                        </div>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    `}
+                </div>
             </div>
         `;
+
+        centerNearestPendingCards(smoothScroll);
+    }
+
+    function openCompletedGoalModal(goalId) {
+        const data = getData();
+        const goal = (data.goals || []).find(g => g.id === goalId);
+        if (!goal) return;
+
+        const realDates = goal.aportes.map(a => a.fechaReal).filter(Boolean).sort();
+        const completedDate = realDates.length > 0 ? realDates[realDates.length - 1] : goal.fechaInicio;
+
+        const html = `
+            <div class="space-y-5">
+                <div class="bg-teal-50 border border-teal-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-teal-600 text-white uppercase">
+                            <i class="ph ph-trophy"></i> Meta 100% Alcanzada
+                        </span>
+                        <h4 class="text-lg font-extrabold text-slate-800 mt-1">${esc(goal.nombre)}</h4>
+                        ${goal.descripcion ? `<p class="text-xs text-slate-600 mt-0.5">${esc(goal.descripcion)}</p>` : ''}
+                        <p class="text-xs text-slate-500 mt-1">Inicio: <b>${formatDateDisplay(goal.fechaInicio)}</b> · Cumplida: <b>${formatDateDisplay(completedDate)}</b></p>
+                    </div>
+                    <div class="text-right">
+                        <span class="text-[11px] font-semibold text-teal-700 block">Fondo Total Alcanzado</span>
+                        <strong class="text-2xl font-extrabold text-teal-800">${formatQ(goal.montoMeta)}</strong>
+                    </div>
+                </div>
+
+                <div>
+                    <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Detalle de los ${goal.numAportes} Aportes Apartados</h4>
+                    <div class="overflow-x-auto rounded-2xl border border-slate-200">
+                        <table class="w-full text-xs text-left">
+                            <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-200">
+                                <tr>
+                                    <th class="px-3.5 py-2.5">Aporte</th>
+                                    <th class="px-3.5 py-2.5">Fecha Programada</th>
+                                    <th class="px-3.5 py-2.5">Fecha en que se Apartó</th>
+                                    <th class="px-3.5 py-2.5 text-right">Monto Apartado</th>
+                                    <th class="px-3.5 py-2.5 text-center">Estado</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                ${goal.aportes.map((ap, idx) => `
+                                    <tr class="hover:bg-slate-50/80">
+                                        <td class="px-3.5 py-2.5 font-bold text-slate-800">Aporte ${ap.numero}/${goal.numAportes}</td>
+                                        <td class="px-3.5 py-2.5 text-slate-600">${formatDateDisplay(ap.fechaProgramada)}</td>
+                                        <td class="px-3.5 py-2.5 font-semibold text-teal-700">${formatDateDisplay(ap.fechaReal)}</td>
+                                        <td class="px-3.5 py-2.5 text-right font-bold text-slate-800">${formatQ(ap.monto)}</td>
+                                        <td class="px-3.5 py-2.5 text-center">
+                                            <button type="button" onclick="closeModal(); toggleGoalAporte('${goal.id}', ${idx});"
+                                                title="Clic para desmarcar este aporte (requiere contraseña)"
+                                                class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-100 text-teal-700 hover:bg-amber-100 hover:text-amber-700 transition">
+                                                Apartado
+                                            </button>
+                                        </td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="flex justify-between items-center pt-3 border-t border-slate-100">
+                    <button type="button" onclick="closeModal(); deleteGoal('${goal.id}');"
+                        class="px-4 py-2 rounded-xl text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 transition flex items-center gap-1.5">
+                        <i class="ph ph-trash"></i> Eliminar del Historial
+                    </button>
+                    <button type="button" onclick="closeModal()" class="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700">
+                        Cerrar
+                    </button>
+                </div>
+            </div>
+        `;
+        openModal('Detalle de Meta Completada', html, 'max-w-2xl');
     }
 
     function openGoalFormModal(goalId = null) {
         if (goalId) {
-            requireAuthAction('edit', 'Modificar meta o proyecto', () => renderGoalFormModalInner(goalId));
+            requireAuthAction('edit', 'Editar meta / proyecto', () => renderGoalFormModalInner(goalId));
         } else {
             renderGoalFormModalInner(null);
         }
@@ -6433,31 +6685,29 @@
                 aportes.push({
                     numero: i + 1,
                     fechaProgramada: addMonthsToDate(fechaInicio, i),
-                    monto,
+                    monto: existing && existing.recolectado ? existing.monto : monto,
                     recolectado: existing ? existing.recolectado : false,
                     fechaReal: existing ? existing.fechaReal : ''
                 });
             }
 
+            const updatedGoal = {
+                id: goal ? goal.id : uid(),
+                nombre,
+                descripcion,
+                fechaInicio,
+                numAportes,
+                montoMeta,
+                aportes
+            };
+            recalculateRemainingGoalAportes(updatedGoal);
+
             if (goal) {
-                goal.nombre = nombre;
-                goal.descripcion = descripcion;
-                goal.fechaInicio = fechaInicio;
-                goal.numAportes = numAportes;
-                goal.montoMeta = montoMeta;
-                goal.aportes = aportes;
+                Object.assign(goal, updatedGoal);
                 logActivity('Metas', 'MODIFICAR', `Editó meta "${nombre}" por ${formatQ(montoMeta)}`);
                 showToast('Meta actualizada.', 'success');
             } else {
-                data.goals.push({
-                    id: uid(),
-                    nombre,
-                    descripcion,
-                    fechaInicio,
-                    numAportes,
-                    montoMeta,
-                    aportes
-                });
+                data.goals.push(updatedGoal);
                 logActivity('Metas', 'CREAR', `Creó meta "${nombre}" por ${formatQ(montoMeta)} (${numAportes} aportes)`);
                 showToast('Meta creada correctamente.', 'success');
             }
@@ -6468,11 +6718,59 @@
     }
 
     function calcGoalPreview() {
-        const n = parseInt(document.getElementById('goal-num').value, 10) || 1;
-        const tot = parseFloat(document.getElementById('goal-monto').value) || 0;
+        const n = parseInt(document.getElementById('goal-num')?.value, 10) || 1;
+        const tot = parseFloat(document.getElementById('goal-monto')?.value) || 0;
         const val = n > 0 ? (tot / n) : 0;
         const box = document.getElementById('goal-preview-box');
         if (box) box.innerHTML = `Aporte periódico estimado: <strong>${formatQ(val)}</strong> (${n} aporte(s))`;
+    }
+
+    function recalculateRemainingGoalAportes(goal) {
+        const collectedTotal = goal.aportes
+            .filter(a => a.recolectado)
+            .reduce((s, a) => s + (Number(a.monto) || 0), 0);
+        const remainingTotal = Math.max(0, +(goal.montoMeta - collectedTotal).toFixed(2));
+        const pendingAportes = goal.aportes.filter(a => !a.recolectado);
+        if (pendingAportes.length === 0) return;
+
+        const baseAmount = +(remainingTotal / pendingAportes.length).toFixed(2);
+        let distributed = 0;
+        pendingAportes.forEach((a, idx) => {
+            if (idx === pendingAportes.length - 1) {
+                a.monto = Math.max(0, +(remainingTotal - distributed).toFixed(2));
+            } else {
+                a.monto = baseAmount;
+                distributed = +(distributed + baseAmount).toFixed(2);
+            }
+        });
+    }
+
+    function updateGoalVariablePreview(remainingBeforeThis, otherPendingCount) {
+        const inp = document.getElementById('goal-real-amount');
+        const preview = document.getElementById('goal-readjust-preview');
+        if (!inp || !preview) return;
+
+        const val = parseFloat(inp.value) || 0;
+        if (val <= 0) {
+            preview.innerHTML = `<span class="text-rose-600 font-semibold">Ingresa un monto mayor a Q 0.00.</span>`;
+            return;
+        }
+        if (val > remainingBeforeThis + 0.001) {
+            preview.innerHTML = `<span class="text-rose-600 font-semibold">El monto supera el saldo pendiente de la meta (${formatQ(remainingBeforeThis)}).</span>`;
+            return;
+        }
+        const newRemaining = Math.max(0, +(remainingBeforeThis - val).toFixed(2));
+        if (otherPendingCount > 0) {
+            const newPerAporte = +(newRemaining / otherPendingCount).toFixed(2);
+            preview.innerHTML = `
+                Por recolectar después de este aporte: <b>${formatQ(newRemaining)}</b><br>
+                Reajuste automático para los <b>${otherPendingCount} aporte(s) pendiente(s)</b>: <strong class="text-teal-700">${formatQ(newPerAporte)} c/u</strong>
+            `;
+        } else {
+            preview.innerHTML = newRemaining === 0
+                ? `<span class="text-teal-700 font-semibold">Con este aporte completas el 100% de la meta.</span>`
+                : `<span class="text-amber-700 font-semibold">Este es el último aporte pendiente; debe cubrir los ${formatQ(remainingBeforeThis)} restantes.</span>`;
+        }
     }
 
     function toggleGoalAporte(goalId, aporteIdx) {
@@ -6482,17 +6780,32 @@
         const ap = goal.aportes[aporteIdx];
 
         if (!ap.recolectado) {
+            const alreadyCollected = goal.aportes
+                .filter((a, i) => a.recolectado && i !== aporteIdx)
+                .reduce((s, a) => s + (Number(a.monto) || 0), 0);
+            const remainingBeforeThis = Math.max(0, +(goal.montoMeta - alreadyCollected).toFixed(2));
+            const otherPendingCount = goal.aportes.filter((a, i) => !a.recolectado && i !== aporteIdx).length;
+
             const html = `
                 <form id="collect-goal-form" class="space-y-4">
                     <p class="text-sm text-slate-600">
-                        Apartar <b>Aporte ${ap.numero}/${goal.numAportes}</b> para <b>${esc(goal.nombre)}</b> por <b>${formatQ(ap.monto)}</b>.
+                        Apartar <b>Aporte ${ap.numero}/${goal.numAportes}</b> para <b>${esc(goal.nombre)}</b> (Por recolectar: <b>${formatQ(remainingBeforeThis)}</b>).
                     </p>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha en que se aparta el dinero *</label>
-                        <input type="date" id="goal-real-date" required value="${todayStr()}"
-                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-teal-500 outline-none">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha de apartado *</label>
+                            <input type="date" id="goal-real-date" required value="${todayStr()}"
+                                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-teal-500 outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-600 mb-1">Monto a apartar (Q) *</label>
+                            <input type="number" step="0.01" min="0.01" max="${remainingBeforeThis}" id="goal-real-amount" required value="${ap.monto}"
+                                oninput="updateGoalVariablePreview(${remainingBeforeThis}, ${otherPendingCount})"
+                                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-teal-500 outline-none">
+                        </div>
                     </div>
-                    <p class="text-xs text-teal-800 bg-teal-50 p-3 rounded-xl border border-teal-100">
+                    <div id="goal-readjust-preview" class="text-xs bg-teal-50 text-teal-900 p-3 rounded-xl border border-teal-100"></div>
+                    <p class="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-100">
                         Este monto se descontará automáticamente de tu dinero físico disponible en <b>Ingresos y Salidas</b>.
                     </p>
                     <div class="flex justify-end gap-2 pt-2">
@@ -6502,25 +6815,46 @@
                 </form>
             `;
             openModal('Registrar Aporte a Meta', html, 'max-w-md');
+            updateGoalVariablePreview(remainingBeforeThis, otherPendingCount);
 
             document.getElementById('collect-goal-form').onsubmit = async (e) => {
                 e.preventDefault();
+                const paidAmount = +(parseFloat(document.getElementById('goal-real-amount').value) || 0).toFixed(2);
+                if (paidAmount <= 0 || paidAmount > remainingBeforeThis + 0.001) {
+                    showToast(`Ingresa un monto válido entre Q 0.01 y ${formatQ(remainingBeforeThis)}.`, 'warning');
+                    return;
+                }
+                if (otherPendingCount === 0 && Math.abs(paidAmount - remainingBeforeThis) > 0.009) {
+                    showToast(`Al ser el último aporte pendiente, el monto debe ser ${formatQ(remainingBeforeThis)}.`, 'warning');
+                    return;
+                }
+
+                ap.monto = paidAmount;
                 ap.recolectado = true;
                 ap.fechaReal = document.getElementById('goal-real-date').value;
+                recalculateRemainingGoalAportes(goal);
+
+                const isGoalCompleted = goal.aportes.every(a => a.recolectado);
                 logActivity('Metas', 'ESTADO', `Apartó Aporte ${ap.numero}/${goal.numAportes} de "${goal.nombre}" (${formatQ(ap.monto)})`);
                 await persistState();
                 closeModal();
-                showToast('Aporte apartado y descontado del flujo neto.', 'success');
-                renderGoalsModule();
+                showToast(
+                    isGoalCompleted
+                        ? `¡Meta "${goal.nombre}" completada al 100% y movida al historial!`
+                        : 'Aporte apartado, aportes pendientes reajustados y descontado del flujo neto.',
+                    'success'
+                );
+                renderGoalsModule(true);
             };
         } else {
             requireAuthAction('edit', `Desmarcar Aporte ${ap.numero}/${goal.numAportes} de "${goal.nombre}"`, async () => {
                 ap.recolectado = false;
                 ap.fechaReal = '';
+                recalculateRemainingGoalAportes(goal);
                 logActivity('Metas', 'ESTADO', `Desmarcó Aporte ${ap.numero}/${goal.numAportes} de "${goal.nombre}"`);
                 await persistState();
-                showToast('Aporte desmarcado y devuelto al flujo disponible.', 'info');
-                renderGoalsModule();
+                showToast('Aporte desmarcado, montos reajustados y devuelto al flujo disponible.', 'info');
+                renderGoalsModule(true);
             });
             renderGoalsModule();
         }
@@ -6548,45 +6882,43 @@
     }
 
     // =========================================================================
-    // 14. MÓDULO 7: HERRAMIENTAS (COSTO REAL DE ELABORACIÓN, MARGEN Y SIMULADOR)
+    // 14. MÓDULO 7: HERRAMIENTAS (COSTO DE ELABORACIÓN, MÁRGENES Y SIMULADOR)
     // =========================================================================
     function renderToolsModule() {
         const data = getData();
+        if (!Array.isArray(data.toolsHistory)) data.toolsHistory = [];
         const container = document.getElementById('module-content');
         const invSummary = getInventorySummary();
-
-        // Asegurar estructura de borrador de receta
-        if (!ui.recipeDraft) {
-            ui.recipeDraft = { productName: '', yieldUnits: 1, ingredients: [] };
-        }
         const rd = ui.recipeDraft;
-        const yieldUnits = Math.max(1, parseFloat(rd.yieldUnits) || 1);
 
-        // Calcular costos de la receta en curso usando precios reales del inventario
-        let totalBatchCost = 0;
         const resolvedIngredients = rd.ingredients.map((ing, idx) => {
-            const invItem = invSummary.find(s => s.articulo === ing.articulo);
-            const refPrice = invItem ? invItem.lastPrice : (Number(ing.manualPrice) || 0);
-            const unitLabel = invItem ? invItem.unidad : (ing.unidad || 'Unidad');
-            const qtyUsed = Number(ing.qtyUsed) || 0;
-            const costLine = +(qtyUsed * refPrice).toFixed(4);
-            totalBatchCost = +(totalBatchCost + costLine).toFixed(4);
-            return { ...ing, idx, refPrice, unitLabel, costLine, inStock: Boolean(invItem) };
+            const found = invSummary.find(it => it.articulo === ing.articulo);
+            const refPrice = found ? (Number(found.lastPrice) || 0) : 0;
+            const unitLabel = found ? found.unidad : 'Unid.';
+            const costLine = +(refPrice * (Number(ing.qtyUsed) || 0)).toFixed(2);
+            return {
+                idx,
+                articulo: ing.articulo,
+                qtyUsed: ing.qtyUsed,
+                unitLabel,
+                refPrice,
+                costLine
+            };
         });
 
+        const totalBatchCost = +(resolvedIngredients.reduce((s, x) => s + x.costLine, 0)).toFixed(2);
+        const yieldUnits = Math.max(1, parseFloat(rd.yieldUnits) || 1);
         const realUnitCost = +(totalBatchCost / yieldUnits).toFixed(2);
-        const suggestedPrice35 = realUnitCost > 0 ? +(realUnitCost / 0.65).toFixed(2) : 0;
-        const suggestedPrice50 = realUnitCost > 0 ? +(realUnitCost * 1.50).toFixed(2) : 0;
+        const suggestedPrice35 = realUnitCost > 0 ? +(realUnitCost / (1 - 0.35)).toFixed(2) : 0;
+        const suggestedPrice50 = realUnitCost > 0 ? +(realUnitCost * 1.5).toFixed(2) : 0;
 
-        // Valores del simulador rápido
-        const simCost = parseFloat(ui.simCost) || 0;
+        const cost = parseFloat(ui.simCost) || 0;
         const simMargin = Math.min(95, Math.max(1, parseFloat(ui.simMargin) || 35));
-        const salePrice = simCost > 0 ? +(simCost / (1 - simMargin / 100)).toFixed(2) : 0;
-        const profitUnit = +(salePrice - simCost).toFixed(2);
+        const salePrice = cost > 0 ? +(cost / (1 - simMargin / 100)).toFixed(2) : 0;
+        const profitUnit = +(salePrice - cost).toFixed(2);
 
-        // Análisis de costos del inventario actual
-        const totalInvValue = invSummary.reduce((sum, it) => sum + (it.totalQty * it.lastPrice), 0);
-        const sortedByPrice = [...invSummary].sort((a, b) => b.lastPrice - a.lastPrice);
+        const totalInvValue = invSummary.reduce((s, it) => s + (it.totalQty * it.lastPrice), 0);
+        const sortedByPrice = [...invSummary].filter(it => it.lastPrice > 0).sort((a, b) => b.lastPrice - a.lastPrice);
         const mostExpensive = sortedByPrice[0] || null;
         const cheapest = sortedByPrice[sortedByPrice.length - 1] || null;
 
@@ -6609,7 +6941,6 @@
                         </button>
                     </div>
 
-                    <!-- Datos del Producto Final -->
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-100">
                         <div class="sm:col-span-2">
                             <label class="block text-xs font-semibold text-slate-600 mb-1">Nombre del Producto a Elaborar</label>
@@ -6625,7 +6956,6 @@
                         </div>
                     </div>
 
-                    <!-- Barra para agregar ingredientes del inventario -->
                     <div>
                         <p class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Agregar Insumo / Ingrediente</p>
                         <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end bg-brand-50/40 p-4 rounded-2xl border border-brand-100">
@@ -6650,7 +6980,6 @@
                         </div>
                     </div>
 
-                    <!-- Tabla de Ingredientes de la Receta -->
                     <div class="overflow-x-auto rounded-2xl border border-slate-200">
                         <table class="w-full text-xs text-left">
                             <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-200">
@@ -6684,7 +7013,6 @@
                         </table>
                     </div>
 
-                    <!-- Resultados Reales del Costeo -->
                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                         <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4">
                             <span class="text-[11px] font-semibold text-slate-500 block">Costo Total de la Receta</span>
@@ -6787,7 +7115,6 @@
                             </div>
                         </div>
 
-                        <!-- Simulador de Compra de Insumos -->
                         <div class="bg-slate-50 p-4 rounded-2xl border border-slate-100 space-y-3">
                             <p class="text-xs font-bold text-slate-700">Simulador de Presupuesto de Compra</p>
                             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -6957,42 +7284,42 @@
             showToast('Selecciona un artículo y una cantidad válida.', 'warning');
             return;
         }
+        const artName = opt ? (opt.dataset.name || opt.textContent) : 'Artículo';
+        const unit = opt ? (opt.dataset.unit || 'Unid.') : 'Unid.';
+        const totalEst = +(price * qty).toFixed(2);
         const data = getData();
         data.toolsHistory.push({
             id: uid(),
             date: todayStr(),
             toolType: 'Simulador de Compra',
-            label: `${qty} ${opt.dataset.unit} de ${opt.dataset.name}`,
-            summary: `Precio referencia: ${formatQ(price)} c/u`,
-            result: formatQ(price * qty)
+            label: `${qty} ${unit} de ${artName}`,
+            summary: `Precio ref.: ${formatQ(price)} c/u`,
+            result: formatQ(totalEst)
         });
         await persistState();
-        showToast('Simulación guardada en el historial.', 'success');
+        showToast('Simulación de compra guardada.', 'success');
         renderToolsModule();
     }
 
-    function deleteToolHistory(id) {
+    async function deleteToolHistory(id) {
         const data = getData();
-        requireAuthAction('delete', 'Eliminar cálculo del historial', async () => {
-            data.toolsHistory = data.toolsHistory.filter(h => h.id !== id);
-            await persistState();
-            renderToolsModule();
-        });
+        data.toolsHistory = data.toolsHistory.filter(h => h.id !== id);
+        await persistState();
+        showToast('Registro eliminado.', 'info');
+        renderToolsModule();
     }
 
     // =========================================================================
-    // 14B. MÓDULO 8: HISTORIAL DE ACTIVIDAD Y AUDITORÍA POR USUARIO
+    // 14B. MÓDULO 8: HISTORIAL (BITÁCORA DE AUDITORÍA POR USUARIO Y MÓDULO)
     // =========================================================================
     function renderHistoryModule() {
         const data = getData();
         if (!Array.isArray(data.auditLog)) data.auditLog = [];
         const container = document.getElementById('module-content');
 
-        // Obtener listas únicas para filtros
-        const uniqueUsers = [...new Set(data.auditLog.map(l => l.user).filter(Boolean))];
-        const uniqueModules = [...new Set(data.auditLog.map(l => l.module).filter(Boolean))];
+        const uniqueUsers = [...new Set(data.auditLog.map(l => l.user).filter(Boolean))].sort();
+        const uniqueModules = [...new Set(data.auditLog.map(l => l.module).filter(Boolean))].sort();
 
-        // Filtrar registros (más recientes primero)
         let logs = [...data.auditLog].reverse();
         if (ui.historyFilterUser) logs = logs.filter(l => l.user === ui.historyFilterUser);
         if (ui.historyFilterModule) logs = logs.filter(l => l.module === ui.historyFilterModule);
@@ -7001,52 +7328,65 @@
             const q = ui.historySearch.toLowerCase();
             logs = logs.filter(l =>
                 (l.details || '').toLowerCase().includes(q) ||
-                (l.user || '').toLowerCase().includes(q) ||
-                (l.module || '').toLowerCase().includes(q)
+                (l.module || '').toLowerCase().includes(q) ||
+                (l.user || '').toLowerCase().includes(q)
             );
         }
 
         const actionBadge = (act) => {
-            if (act === 'CREAR') return '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-700">Registro Nuevo</span>';
-            if (act === 'MODIFICAR') return '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-700">Modificación</span>';
-            if (act === 'ELIMINAR') return '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-100 text-rose-700">Eliminación</span>';
-            return '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-brand-100 text-brand-700">Cambio Estado</span>';
+            if (act === 'CREAR') return 'bg-emerald-100 text-emerald-700';
+            if (act === 'MODIFICAR') return 'bg-amber-100 text-amber-700';
+            if (act === 'ELIMINAR') return 'bg-rose-100 text-rose-700';
+            return 'bg-indigo-100 text-indigo-700';
         };
 
         container.innerHTML = `
             <div class="space-y-6">
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
-                        <h2 class="text-xl font-bold text-slate-800">Historial de Movimientos y Auditoría</h2>
-                        <p class="text-xs text-slate-500">Registro detallado de quién creó, modificó o eliminó información en este perfil de negocio.</p>
+                        <h2 class="text-xl font-bold text-slate-800">Historial de Actividad del Negocio</h2>
+                        <p class="text-xs text-slate-500">Registro automático de creaciones, ediciones, eliminaciones y cambios de estado.</p>
                     </div>
-                    <span class="px-3.5 py-2 rounded-2xl bg-slate-100 text-slate-700 text-xs font-bold self-start sm:self-auto">
+                    <span class="px-3.5 py-1.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700 self-start sm:self-auto">
                         ${logs.length} registro(s)
                     </span>
                 </div>
 
                 <!-- Filtros -->
                 <div class="bg-white rounded-3xl p-4 border border-slate-200/80 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <div class="relative">
-                        <i class="ph ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
-                        <input type="text" id="hist-search-inp" value="${esc(ui.historySearch)}" oninput="onHistorySearchInput(this.value)" placeholder="Buscar detalle..."
-                            class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-brand-500">
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Buscar detalle</label>
+                        <input type="text" value="${esc(ui.historySearch)}" oninput="ui.historySearch=this.value; renderHistoryModule();"
+                            placeholder="Buscar acción o concepto..."
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-brand-500">
                     </div>
-                    <select onchange="ui.historyFilterUser=this.value; renderHistoryModule();" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
-                        <option value="">Todos los usuarios</option>
-                        ${uniqueUsers.map(u => `<option value="${esc(u)}" ${ui.historyFilterUser === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}
-                    </select>
-                    <select onchange="ui.historyFilterModule=this.value; renderHistoryModule();" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
-                        <option value="">Todos los módulos</option>
-                        ${uniqueModules.map(m => `<option value="${esc(m)}" ${ui.historyFilterModule === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-                    </select>
-                    <select onchange="ui.historyFilterAction=this.value; renderHistoryModule();" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
-                        <option value="">Todas las acciones</option>
-                        <option value="CREAR" ${ui.historyFilterAction === 'CREAR' ? 'selected' : ''}>Registros Nuevos</option>
-                        <option value="MODIFICAR" ${ui.historyFilterAction === 'MODIFICAR' ? 'selected' : ''}>Modificaciones</option>
-                        <option value="ESTADO" ${ui.historyFilterAction === 'ESTADO' ? 'selected' : ''}>Cambios de Estado</option>
-                        <option value="ELIMINAR" ${ui.historyFilterAction === 'ELIMINAR' ? 'selected' : ''}>Eliminaciones</option>
-                    </select>
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Usuario</label>
+                        <select onchange="ui.historyFilterUser=this.value; renderHistoryModule();"
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
+                            <option value="">Todos los usuarios</option>
+                            ${uniqueUsers.map(u => `<option value="${esc(u)}" ${ui.historyFilterUser === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Módulo</label>
+                        <select onchange="ui.historyFilterModule=this.value; renderHistoryModule();"
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
+                            <option value="">Todos los módulos</option>
+                            ${uniqueModules.map(m => `<option value="${esc(m)}" ${ui.historyFilterModule === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Tipo de Acción</label>
+                        <select onchange="ui.historyFilterAction=this.value; renderHistoryModule();"
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white outline-none">
+                            <option value="">Todas las acciones</option>
+                            <option value="CREAR" ${ui.historyFilterAction === 'CREAR' ? 'selected' : ''}>Creación</option>
+                            <option value="MODIFICAR" ${ui.historyFilterAction === 'MODIFICAR' ? 'selected' : ''}>Modificación</option>
+                            <option value="ESTADO" ${ui.historyFilterAction === 'ESTADO' ? 'selected' : ''}>Cambio de Estado</option>
+                            <option value="ELIMINAR" ${ui.historyFilterAction === 'ELIMINAR' ? 'selected' : ''}>Eliminación</option>
+                        </select>
+                    </div>
                 </div>
 
                 <!-- Tabla de Historial -->
@@ -7055,22 +7395,27 @@
                         <table class="w-full text-xs text-left">
                             <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-100">
                                 <tr>
-                                    <th class="px-4 py-3.5">Fecha y Hora</th>
-                                    <th class="px-4 py-3.5">Usuario</th>
-                                    <th class="px-4 py-3.5">Módulo</th>
-                                    <th class="px-4 py-3.5">Acción</th>
-                                    <th class="px-4 py-3.5">Detalle de la Operación</th>
+                                    <th class="px-4 py-3">Fecha y Hora</th>
+                                    <th class="px-4 py-3">Usuario</th>
+                                    <th class="px-4 py-3">Módulo</th>
+                                    <th class="px-4 py-3">Acción</th>
+                                    <th class="px-4 py-3">Detalle del Movimiento</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100">
                                 ${logs.length === 0 ? `
-                                    <tr><td colspan="5" class="px-5 py-10 text-center text-slate-400">No hay registros en el historial para los filtros seleccionados.</td></tr>
+                                    <tr><td colspan="5" class="px-4 py-10 text-center text-slate-400">No hay registros en el historial para los filtros seleccionados.</td></tr>
                                 ` : logs.map(l => `
-                                    <tr class="hover:bg-slate-50/70">
-                                        <td class="px-4 py-3 whitespace-nowrap text-slate-600 font-medium">${formatDateDisplay(l.date)} · ${esc(l.time)}</td>
-                                        <td class="px-4 py-3 whitespace-nowrap font-bold text-slate-800">${esc(l.user)}</td>
-                                        <td class="px-4 py-3 whitespace-nowrap text-slate-600">${esc(l.module)}</td>
-                                        <td class="px-4 py-3 whitespace-nowrap">${actionBadge(l.action)}</td>
+                                    <tr class="hover:bg-slate-50/80">
+                                        <td class="px-4 py-3 whitespace-nowrap text-slate-600">
+                                            <span class="font-semibold text-slate-800">${formatDateDisplay(l.date)}</span>
+                                            <span class="text-slate-400 ml-1">${esc(l.time || '')}</span>
+                                        </td>
+                                        <td class="px-4 py-3 font-semibold text-slate-700 whitespace-nowrap">${esc(l.user)}</td>
+                                        <td class="px-4 py-3 text-slate-600 whitespace-nowrap">${esc(l.module)}</td>
+                                        <td class="px-4 py-3 whitespace-nowrap">
+                                            <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${actionBadge(l.action)}">${esc(l.action)}</span>
+                                        </td>
                                         <td class="px-4 py-3 text-slate-700">${esc(l.details)}</td>
                                     </tr>
                                 `).join('')}
@@ -7080,16 +7425,6 @@
                 </div>
             </div>
         `;
-    }
-
-    function onHistorySearchInput(val) {
-        ui.historySearch = val;
-        renderHistoryModule();
-        const inp = document.getElementById('hist-search-inp');
-        if (inp) {
-            inp.focus();
-            inp.setSelectionRange(val.length, val.length);
-        }
     }
 
     // =========================================================================
