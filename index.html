@@ -2798,15 +2798,289 @@
         });
     }
 
-    // =========================================================================
+// =========================================================================
     // 10. MÓDULO 2: INGRESO DE FACTURAS (FORMULARIO, VISTA PREVIA E HISTORIAL)
     // =========================================================================
+    function getConfiguredInvoiceCards(data) {
+        if (!data) data = getData();
+        if (!Array.isArray(data.invoiceCardsConfig)) data.invoiceCardsConfig = [];
+        if (!data.catalogs) data.catalogs = {};
+        if (!Array.isArray(data.catalogs.tarjetas)) data.catalogs.tarjetas = [];
+
+        // Sincronizar tarjetas existentes en el catálogo si aún no tienen configuración de corte/pago
+        data.catalogs.tarjetas.forEach(t => {
+            const name = typeof t === 'string' ? t : (t && t.name ? t.name : '');
+            if (!name) return;
+            const exists = data.invoiceCardsConfig.some(c => c.name.toLowerCase() === name.toLowerCase());
+            if (!exists) {
+                data.invoiceCardsConfig.push({
+                    id: uid(),
+                    name,
+                    cutoffDay: 15,
+                    paymentDay: 5
+                });
+            }
+        });
+
+        return data.invoiceCardsConfig;
+    }
+
+    function clampDayToMonth(year, monthIndex0, day) {
+        // monthIndex0: 0 = Enero ... 11 = Diciembre
+        const lastDayOfMonth = new Date(year, monthIndex0 + 1, 0).getDate();
+        const safeDay = Math.max(1, Math.min(Number(day) || 1, lastDayOfMonth));
+        return new Date(year, monthIndex0, safeDay);
+    }
+
+    function formatIsoLocalDate(dateObj) {
+        const y = dateObj.getFullYear();
+        const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+        const d = String(dateObj.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
+
+    function parseIsoLocalDate(isoStr) {
+        if (!isoStr || typeof isoStr !== 'string') return null;
+        const parts = isoStr.split('-').map(Number);
+        if (parts.length !== 3 || parts.some(isNaN)) return null;
+        return new Date(parts[0], parts[1] - 1, parts[2]);
+    }
+
+    /**
+     * Calcula fecha de pago y rango del ciclo de corte según fecha de registro,
+     * día de corte (1-31) y día de pago (1-31).
+     * Ejemplo: corte 9, pago 1.
+     * - Registro 5 dic (<= 9 dic): ciclo del 10 nov al 9 dic -> paga 1 ene.
+     * - Registro 10 dic (> 9 dic): ciclo del 10 dic al 9 ene -> paga 1 feb.
+     */
+    function calculateCardBillingInfo(fechaRegistroStr, cutoffDayInput, paymentDayInput) {
+        const regDate = parseIsoLocalDate(fechaRegistroStr);
+        const cutoffDay = Math.max(1, Math.min(31, parseInt(cutoffDayInput, 10) || 1));
+        const paymentDay = Math.max(1, Math.min(31, parseInt(paymentDayInput, 10) || 1));
+
+        if (!regDate) {
+            return { fechaPago: '', cycleStartStr: '', cycleEndStr: '', cutoffDay, paymentDay };
+        }
+
+        const y = regDate.getFullYear();
+        const m = regDate.getMonth();
+
+        const cutoffThisMonth = clampDayToMonth(y, m, cutoffDay);
+
+        let cycleStartDate;
+        let cycleEndDate;
+        let closingMonthYear;
+        let closingMonthIndex0;
+
+        if (regDate.getTime() <= cutoffThisMonth.getTime()) {
+            // Pertenece al corte de este mes (ej. 5 dic <= 9 dic -> cierra 9 dic, inicia 10 nov)
+            cycleEndDate = cutoffThisMonth;
+            const prevMonthCutoff = clampDayToMonth(y, m - 1, cutoffDay);
+            cycleStartDate = new Date(prevMonthCutoff.getFullYear(), prevMonthCutoff.getMonth(), prevMonthCutoff.getDate() + 1);
+            closingMonthYear = cycleEndDate.getFullYear();
+            closingMonthIndex0 = cycleEndDate.getMonth();
+        } else {
+            // Pasó el corte de este mes (ej. 10 dic > 9 dic -> inicia 10 dic, cierra 9 ene)
+            cycleStartDate = new Date(cutoffThisMonth.getFullYear(), cutoffThisMonth.getMonth(), cutoffThisMonth.getDate() + 1);
+            cycleEndDate = clampDayToMonth(y, m + 1, cutoffDay);
+            closingMonthYear = cycleEndDate.getFullYear();
+            closingMonthIndex0 = cycleEndDate.getMonth();
+        }
+
+        // El pago corresponde al mes siguiente al mes de cierre del ciclo
+        // (ej. cierra en diciembre -> paga 1 de enero; cierra en enero -> paga 1 de febrero)
+        const paymentMonthIndex0 = closingMonthIndex0 + 1;
+        const paymentDate = clampDayToMonth(closingMonthYear, paymentMonthIndex0, paymentDay);
+
+        return {
+            fechaPago: formatIsoLocalDate(paymentDate),
+            cycleStartStr: formatIsoLocalDate(cycleStartDate),
+            cycleEndStr: formatIsoLocalDate(cycleEndDate),
+            cutoffDay,
+            paymentDay
+        };
+    }
+
+    function applySelectedCardToInvoiceDraft(cardName, fechaRegistroStr) {
+        const data = getData();
+        const cards = getConfiguredInvoiceCards(data);
+        const found = cards.find(c => c.name === cardName);
+
+        if (!ui.invoiceDraft) return;
+        ui.invoiceDraft.tarjetaNombre = cardName || '';
+
+        if (!found) {
+            ui.invoiceDraft.fechaPago = '';
+            ui.invoiceDraft.tarjetaCorteDia = '';
+            ui.invoiceDraft.tarjetaPagoDia = '';
+            return null;
+        }
+
+        const info = calculateCardBillingInfo(
+            fechaRegistroStr || ui.invoiceDraft.fechaRegistro,
+            found.cutoffDay,
+            found.paymentDay
+        );
+
+        ui.invoiceDraft.tarjetaCorteDia = found.cutoffDay;
+        ui.invoiceDraft.tarjetaPagoDia = found.paymentDay;
+        ui.invoiceDraft.fechaPago = info.fechaPago;
+        return info;
+    }
+
+    function openInvoiceCardsConfigModal() {
+        const data = getData();
+        const cards = getConfiguredInvoiceCards(data);
+
+        const renderRows = () => cards.map((c, idx) => `
+            <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
+                <div class="sm:col-span-5">
+                    <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Nombre de Tarjeta</label>
+                    <input type="text" data-card-idx="${idx}" data-field="name" value="${esc(c.name)}" placeholder="Ej. Ysi Promerica"
+                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white outline-none focus:border-brand-500">
+                </div>
+                <div class="sm:col-span-3">
+                    <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Día de Corte (1-31)</label>
+                    <input type="number" min="1" max="31" data-card-idx="${idx}" data-field="cutoffDay" value="${c.cutoffDay}"
+                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white outline-none focus:border-brand-500">
+                </div>
+                <div class="sm:col-span-3">
+                    <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Día de Pago (1-31)</label>
+                    <input type="number" min="1" max="31" data-card-idx="${idx}" data-field="paymentDay" value="${c.paymentDay}"
+                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white outline-none focus:border-brand-500">
+                </div>
+                <div class="sm:col-span-1 flex justify-end">
+                    <button type="button" onclick="removeConfiguredInvoiceCard(${idx})"
+                        class="p-2 rounded-xl text-rose-500 hover:bg-rose-50 transition" title="Quitar tarjeta">
+                        <i class="ph ph-trash text-base"></i>
+                    </button>
+                </div>
+            </div>
+        `).join('');
+
+        const html = `
+            <div class="space-y-4">
+                <div class="bg-brand-50 border border-brand-100 rounded-2xl p-3.5 text-xs text-brand-900 space-y-1">
+                    <p class="font-bold">¿Cómo calcula la fecha de pago?</p>
+                    <p>Ejemplo: si <b>Ysi Promerica</b> corta el <b>día 9</b> y paga el <b>día 1</b>:</p>
+                    <p>• Compras del <b>10 de nov al 9 de dic</b> → pagan el <b>1 de enero</b>.</p>
+                    <p>• Compras del <b>10 de dic al 9 de ene</b> → pagan el <b>1 de febrero</b>.</p>
+                </div>
+
+                <div id="invoice-cards-list" class="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                    ${cards.length === 0
+                        ? '<p class="text-xs text-slate-400 text-center py-6">Aún no hay tarjetas configuradas. Agrega una abajo.</p>'
+                        : renderRows()}
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                    <button type="button" onclick="addConfiguredInvoiceCardRow()"
+                        class="px-3.5 py-2 rounded-xl text-xs font-semibold text-brand-700 bg-brand-50 hover:bg-brand-100 border border-brand-200 transition flex items-center gap-1.5">
+                        <i class="ph ph-plus-circle text-base"></i> Agregar Tarjeta
+                    </button>
+                    <div class="flex items-center gap-2">
+                        <button type="button" onclick="closeModal()"
+                            class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">
+                            Cancelar
+                        </button>
+                        <button type="button" onclick="saveConfiguredInvoiceCards()"
+                            class="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700">
+                            Guardar Tarjetas
+                        </button>
+                    </div>
+                </div>
+            </div>
+        `;
+        openModal('Configurar Tarjetas (Corte y Pago)', html, 'max-w-2xl');
+    }
+
+    function syncCardInputsFromModal() {
+        const data = getData();
+        const cards = getConfiguredInvoiceCards(data);
+        const inputs = document.querySelectorAll('#invoice-cards-list [data-card-idx]');
+        inputs.forEach(inp => {
+            const idx = parseInt(inp.getAttribute('data-card-idx'), 10);
+            const field = inp.getAttribute('data-field');
+            if (!cards[idx] || !field) return;
+            if (field === 'name') {
+                cards[idx].name = inp.value.trim();
+            } else {
+                const n = parseInt(inp.value, 10);
+                cards[idx][field] = (!isNaN(n) && n >= 1 && n <= 31) ? n : 1;
+            }
+        });
+        return cards;
+    }
+
+    function addConfiguredInvoiceCardRow() {
+        const cards = syncCardInputsFromModal();
+        cards.push({
+            id: uid(),
+            name: '',
+            cutoffDay: 9,
+            paymentDay: 1
+        });
+        openInvoiceCardsConfigModal();
+    }
+
+    function removeConfiguredInvoiceCard(idx) {
+        const cards = syncCardInputsFromModal();
+        cards.splice(idx, 1);
+        openInvoiceCardsConfigModal();
+    }
+
+    async function saveConfiguredInvoiceCards() {
+        const data = getData();
+        const rawCards = syncCardInputsFromModal();
+        const validCards = [];
+        const seenNames = new Set();
+
+        for (const c of rawCards) {
+            const cleanName = (c.name || '').trim();
+            if (!cleanName) continue;
+            const key = cleanName.toLowerCase();
+            if (seenNames.has(key)) continue;
+            seenNames.add(key);
+
+            const cutoffDay = Math.max(1, Math.min(31, parseInt(c.cutoffDay, 10) || 1));
+            const paymentDay = Math.max(1, Math.min(31, parseInt(c.paymentDay, 10) || 1));
+
+            validCards.push({
+                id: c.id || uid(),
+                name: cleanName,
+                cutoffDay,
+                paymentDay
+            });
+
+            // Mantener sincronizado el catálogo de tarjetas si existe
+            if (!data.catalogs.tarjetas.some(t => (typeof t === 'string' ? t : t.name).toLowerCase() === key)) {
+                data.catalogs.tarjetas.push({ id: uid(), name: cleanName });
+            }
+        }
+
+        data.invoiceCardsConfig = validCards;
+
+        // Si hay un borrador de factura abierto con tarjeta seleccionada, recalcular fecha de pago
+        if (ui.invoiceDraft && ui.invoiceDraft.tarjetaNombre) {
+            applySelectedCardToInvoiceDraft(ui.invoiceDraft.tarjetaNombre, ui.invoiceDraft.fechaRegistro);
+        }
+
+        logActivity('Facturas', 'CONFIGURAR', `Actualizó ${validCards.length} tarjeta(s) de corte y pago`);
+        await persistState();
+        closeModal();
+        showToast('Configuración de tarjetas guardada.', 'success');
+        if (ui.activeModule === 'invoices') renderInvoicesModule();
+    }
+
     function initNewInvoiceDraft() {
         ui.editingInvoiceId = null;
         ui.invoiceDraft = {
             fechaRegistro: todayStr(),
             tipoPago: '',
             proveedor: '',
+            tarjetaNombre: '',
+            tarjetaCorteDia: '',
+            tarjetaPagoDia: '',
             fechaPago: '',
             lugar: '',
             items: []
@@ -2823,6 +3097,7 @@
             closeModal();
             ui.editingInvoiceId = inv.id;
             ui.invoiceDraft = JSON.parse(JSON.stringify(inv));
+            if (!ui.invoiceDraft.tarjetaNombre) ui.invoiceDraft.tarjetaNombre = '';
             ui.invoiceFormOpen = true;
             renderInvoicesModule();
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2833,6 +3108,7 @@
         const data = getData();
         const container = document.getElementById('module-content');
         const cats = data.catalogs;
+        const configuredCards = getConfiguredInvoiceCards(data);
 
         // Filtrar historial
         let filteredInvoices = [...data.invoices].sort((a, b) => b.fechaRegistro.localeCompare(a.fechaRegistro));
@@ -2843,8 +3119,19 @@
         }
 
         const draft = ui.invoiceDraft;
-        const isTarjeta = draft && draft.tipoPago && draft.tipoPago.toLowerCase().includes('tarjeta');
+        const isTarjeta = Boolean(draft && draft.tipoPago && draft.tipoPago.toLowerCase().includes('tarjeta'));
         const draftTotal = draft ? draft.items.reduce((sum, it) => sum + (Number(it.subtotal) || 0), 0) : 0;
+
+        let billingPreview = null;
+        if (isTarjeta && draft && draft.tarjetaNombre) {
+            const cardObj = configuredCards.find(c => c.name === draft.tarjetaNombre);
+            if (cardObj) {
+                billingPreview = calculateCardBillingInfo(draft.fechaRegistro, cardObj.cutoffDay, cardObj.paymentDay);
+                if (billingPreview.fechaPago && draft.fechaPago !== billingPreview.fechaPago) {
+                    draft.fechaPago = billingPreview.fechaPago;
+                }
+            }
+        }
 
         container.innerHTML = `
             <div class="space-y-6">
@@ -2854,11 +3141,18 @@
                         <h2 class="text-xl font-bold text-slate-800">Registro y Control de Facturas</h2>
                         <p class="text-xs text-slate-500">Cada factura guardada alimenta automáticamente tu inventario y su historial de precios.</p>
                     </div>
-                    <button onclick="${ui.invoiceFormOpen ? 'ui.invoiceFormOpen=false; renderInvoicesModule();' : 'initNewInvoiceDraft()'}"
-                        class="px-5 py-2.5 rounded-2xl ${ui.invoiceFormOpen ? 'bg-slate-200 text-slate-700 hover:bg-slate-300' : 'bg-brand-600 text-white hover:bg-brand-700 shadow-md shadow-brand-200'} text-sm font-semibold transition flex items-center justify-center gap-2">
-                        <i class="ph ${ui.invoiceFormOpen ? 'ph-x' : 'ph-plus-circle'} text-lg"></i>
-                        <span>${ui.invoiceFormOpen ? 'Cerrar Formulario' : 'Ingresar Nueva Factura'}</span>
-                    </button>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button onclick="openInvoiceCardsConfigModal()"
+                            class="px-4 py-2.5 rounded-2xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 text-xs font-semibold transition flex items-center justify-center gap-1.5">
+                            <i class="ph ph-credit-card text-base"></i>
+                            <span>Configurar Tarjetas (${configuredCards.length})</span>
+                        </button>
+                        <button onclick="${ui.invoiceFormOpen ? 'ui.invoiceFormOpen=false; renderInvoicesModule();' : 'initNewInvoiceDraft()'}"
+                            class="px-5 py-2.5 rounded-2xl ${ui.invoiceFormOpen ? 'bg-slate-200 text-slate-700 hover:bg-slate-300' : 'bg-brand-600 text-white hover:bg-brand-700 shadow-md shadow-brand-200'} text-sm font-semibold transition flex items-center justify-center gap-2">
+                            <i class="ph ${ui.invoiceFormOpen ? 'ph-x' : 'ph-plus-circle'} text-lg"></i>
+                            <span>${ui.invoiceFormOpen ? 'Cerrar Formulario' : 'Ingresar Nueva Factura'}</span>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Formulario Desplegable de Factura -->
@@ -2876,7 +3170,7 @@
                         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-100">
                             <div>
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Fecha de Registro *</label>
-                                <input type="date" id="inv-fecha-reg" value="${esc(draft.fechaRegistro)}" onchange="syncInvoiceHeader()"
+                                <input type="date" id="inv-fecha-reg" value="${esc(draft.fechaRegistro)}" onchange="syncInvoiceHeader(true)"
                                     class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
                             </div>
                             <div>
@@ -2896,11 +3190,33 @@
                                 </select>
                             </div>
                             <div>
-                                <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                                    Fecha de Pago ${isTarjeta ? '<span class="text-brand-600">(Tarjeta)</span>' : '<span class="text-slate-400">(Solo Tarjeta)</span>'}
-                                </label>
-                                <input type="date" id="inv-fecha-pago" value="${isTarjeta ? esc(draft.fechaPago) : ''}" ${isTarjeta ? '' : 'disabled'} onchange="syncInvoiceHeader()"
-                                    class="w-full px-3 py-2 rounded-xl border text-sm outline-none transition ${isTarjeta ? 'border-brand-300 bg-white focus:border-brand-500' : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'}">
+                                <div class="flex items-center justify-between mb-1">
+                                    <label class="block text-[11px] font-bold uppercase text-slate-500">
+                                        Fecha de Pago ${isTarjeta ? '<span class="text-brand-600">(Tarjeta)</span>' : '<span class="text-slate-400">(Solo Tarjeta)</span>'}
+                                    </label>
+                                    ${isTarjeta ? `
+                                        <button type="button" onclick="syncInvoiceHeader(); openInvoiceCardsConfigModal();"
+                                            class="text-[10px] font-bold text-purple-700 hover:underline">
+                                            + Tarjetas
+                                        </button>
+                                    ` : ''}
+                                </div>
+                                ${isTarjeta ? `
+                                    <select id="inv-fecha-pago-card" onchange="syncInvoiceHeader(true)"
+                                        class="w-full px-3 py-2 rounded-xl border border-brand-300 text-sm font-semibold bg-white text-slate-800 focus:border-brand-500 outline-none">
+                                        <option value="">Seleccionar tarjeta...</option>
+                                        ${configuredCards.map(c => {
+                                            const calc = calculateCardBillingInfo(draft.fechaRegistro, c.cutoffDay, c.paymentDay);
+                                            const payText = calc.fechaPago ? formatDateDisplay(calc.fechaPago) : `Día ${c.paymentDay}`;
+                                            return `<option value="${esc(c.name)}" ${draft.tarjetaNombre === c.name ? 'selected' : ''}>${esc(c.name)} → Paga ${payText} (Corte día ${c.cutoffDay})</option>`;
+                                        }).join('')}
+                                    </select>
+                                ` : `
+                                    <select id="inv-fecha-pago-card" disabled
+                                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-slate-100 text-slate-400 cursor-not-allowed outline-none">
+                                        <option value="">Solo aplica con Tarjeta</option>
+                                    </select>
+                                `}
                             </div>
                             <div>
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Lugar *</label>
@@ -2911,6 +3227,29 @@
                                 </select>
                             </div>
                         </div>
+
+                        ${isTarjeta ? `
+                            <div class="bg-purple-50/70 border border-purple-200/80 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                                ${draft.tarjetaNombre && billingPreview && billingPreview.fechaPago ? `
+                                    <div class="text-purple-950">
+                                        <span class="font-bold text-purple-800">Tarjeta ${esc(draft.tarjetaNombre)}:</span>
+                                        compras del <b>${formatDateDisplay(billingPreview.cycleStartStr)}</b> al <b>${formatDateDisplay(billingPreview.cycleEndStr)}</b>
+                                        (corte día ${billingPreview.cutoffDay}, pago día ${billingPreview.paymentDay}).
+                                    </div>
+                                    <div class="px-3 py-1.5 rounded-xl bg-purple-700 text-white font-bold shrink-0">
+                                        Fecha de Pago: ${formatDateDisplay(billingPreview.fechaPago)}
+                                    </div>
+                                ` : `
+                                    <div class="text-purple-900">
+                                        Selecciona una tarjeta configurada en <b>Fecha de Pago</b> para calcular automáticamente el corte y la fecha de pago.
+                                    </div>
+                                    <button type="button" onclick="syncInvoiceHeader(); openInvoiceCardsConfigModal();"
+                                        class="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-semibold shrink-0">
+                                        Configurar Tarjeta
+                                    </button>
+                                `}
+                            </div>
+                        ` : ''}
 
                         <!-- Fila Lateral para Agregar Artículos -->
                         <div>
@@ -3040,7 +3379,8 @@
                         <table class="w-full text-sm text-left">
                             <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-100">
                                 <tr>
-                                    <th class="px-5 py-3.5">Fecha</th>
+                                    <th class="px-5 py-3.5">Fecha de Registro</th>
+                                    <th class="px-5 py-3.5">Fecha de Pago</th>
                                     <th class="px-5 py-3.5">Proveedor</th>
                                     <th class="px-5 py-3.5">Lugar</th>
                                     <th class="px-5 py-3.5">Tipo de Pago</th>
@@ -3051,15 +3391,16 @@
                             </thead>
                             <tbody class="divide-y divide-slate-100">
                                 ${filteredInvoices.length === 0 ? `
-                                    <tr><td colspan="7" class="px-5 py-10 text-center text-slate-400 text-sm">No se encontraron facturas para los criterios seleccionados.</td></tr>
+                                    <tr><td colspan="8" class="px-5 py-10 text-center text-slate-400 text-sm">No se encontraron facturas para los criterios seleccionados.</td></tr>
                                 ` : filteredInvoices.map(inv => `
                                     <tr onclick="viewInvoiceDetail('${inv.id}')" class="hover:bg-brand-50/40 cursor-pointer transition">
                                         <td class="px-5 py-3.5 font-medium text-slate-700 whitespace-nowrap">${formatDateDisplay(inv.fechaRegistro)}</td>
+                                        <td class="px-5 py-3.5 font-semibold whitespace-nowrap ${inv.fechaPago ? 'text-brand-700' : 'text-slate-400'}">${inv.fechaPago ? formatDateDisplay(inv.fechaPago) : '—'}</td>
                                         <td class="px-5 py-3.5 font-semibold text-slate-800">${esc(inv.proveedor)}</td>
                                         <td class="px-5 py-3.5 text-slate-600">${esc(inv.lugar)}</td>
                                         <td class="px-5 py-3.5">
                                             <span class="px-2.5 py-1 rounded-lg text-xs font-semibold ${inv.tipoPago.toLowerCase().includes('tarjeta') ? 'bg-purple-50 text-purple-700' : 'bg-slate-100 text-slate-700'}">
-                                                ${esc(inv.tipoPago)}
+                                                ${esc(inv.tipoPago)}${inv.tarjetaNombre ? ` · ${esc(inv.tarjetaNombre)}` : ''}
                                             </span>
                                         </td>
                                         <td class="px-5 py-3.5 text-center text-slate-600">${inv.items.length}</td>
@@ -3087,12 +3428,34 @@
 
     function syncInvoiceHeader(rerender = false) {
         if (!ui.invoiceDraft) return;
-        ui.invoiceDraft.fechaRegistro = document.getElementById('inv-fecha-reg').value;
-        ui.invoiceDraft.tipoPago = document.getElementById('inv-tipo-pago').value;
-        ui.invoiceDraft.proveedor = document.getElementById('inv-proveedor').value;
-        ui.invoiceDraft.lugar = document.getElementById('inv-lugar').value;
-        const isTarjeta = ui.invoiceDraft.tipoPago.toLowerCase().includes('tarjeta');
-        ui.invoiceDraft.fechaPago = isTarjeta ? document.getElementById('inv-fecha-pago').value : '';
+        const fechaRegEl = document.getElementById('inv-fecha-reg');
+        const tipoPagoEl = document.getElementById('inv-tipo-pago');
+        const proveedorEl = document.getElementById('inv-proveedor');
+        const lugarEl = document.getElementById('inv-lugar');
+        const cardSelectEl = document.getElementById('inv-fecha-pago-card');
+
+        if (fechaRegEl) ui.invoiceDraft.fechaRegistro = fechaRegEl.value;
+        if (tipoPagoEl) ui.invoiceDraft.tipoPago = tipoPagoEl.value;
+        if (proveedorEl) ui.invoiceDraft.proveedor = proveedorEl.value;
+        if (lugarEl) ui.invoiceDraft.lugar = lugarEl.value;
+
+        const isTarjeta = (ui.invoiceDraft.tipoPago || '').toLowerCase().includes('tarjeta');
+        if (isTarjeta) {
+            if (cardSelectEl && !cardSelectEl.disabled) {
+                ui.invoiceDraft.tarjetaNombre = cardSelectEl.value;
+            }
+            if (ui.invoiceDraft.tarjetaNombre) {
+                applySelectedCardToInvoiceDraft(ui.invoiceDraft.tarjetaNombre, ui.invoiceDraft.fechaRegistro);
+            } else {
+                ui.invoiceDraft.fechaPago = '';
+            }
+        } else {
+            ui.invoiceDraft.tarjetaNombre = '';
+            ui.invoiceDraft.tarjetaCorteDia = '';
+            ui.invoiceDraft.tarjetaPagoDia = '';
+            ui.invoiceDraft.fechaPago = '';
+        }
+
         if (rerender) renderInvoicesModule();
     }
 
@@ -3132,8 +3495,14 @@
     function previewAndSaveInvoice() {
         syncInvoiceHeader();
         const d = ui.invoiceDraft;
+        const isTarjeta = Boolean(d.tipoPago && d.tipoPago.toLowerCase().includes('tarjeta'));
+
         if (!d.fechaRegistro || !d.tipoPago || !d.proveedor || !d.lugar) {
             showToast('Completa todos los campos del encabezado de la factura.', 'warning');
+            return;
+        }
+        if (isTarjeta && (!d.tarjetaNombre || !d.fechaPago)) {
+            showToast('Selecciona una tarjeta configurada para calcular la fecha de pago.', 'warning');
             return;
         }
         if (d.items.length === 0) {
@@ -3153,6 +3522,7 @@
                     <div><span class="text-slate-400 block">Proveedor</span><strong class="text-slate-800">${esc(d.proveedor)}</strong></div>
                     <div><span class="text-slate-400 block">Lugar</span><strong class="text-slate-800">${esc(d.lugar)}</strong></div>
                     <div><span class="text-slate-400 block">Tipo de Pago</span><strong class="text-slate-800">${esc(d.tipoPago)}</strong></div>
+                    ${d.tarjetaNombre ? `<div><span class="text-slate-400 block">Tarjeta</span><strong class="text-purple-700">${esc(d.tarjetaNombre)}</strong></div>` : ''}
                     ${d.fechaPago ? `<div><span class="text-slate-400 block">Fecha de Pago (Tarjeta)</span><strong class="text-brand-700">${formatDateDisplay(d.fechaPago)}</strong></div>` : ''}
                 </div>
                 <div class="overflow-x-auto rounded-xl border border-slate-200">
@@ -3203,6 +3573,9 @@
             fechaRegistro: d.fechaRegistro,
             tipoPago: d.tipoPago,
             proveedor: d.proveedor,
+            tarjetaNombre: d.tarjetaNombre || '',
+            tarjetaCorteDia: d.tarjetaCorteDia || '',
+            tarjetaPagoDia: d.tarjetaPagoDia || '',
             fechaPago: d.fechaPago,
             lugar: d.lugar,
             items: d.items,
@@ -3222,7 +3595,7 @@
                 invoiceId: invoiceObj.id,
                 type: 'salida',
                 date: invoiceObj.fechaRegistro,
-                descripcion: `Factura - ${invoiceObj.proveedor}`,
+                descripcion: `Factura - ${invoiceObj.proveedor}${invoiceObj.tarjetaNombre ? ` (${invoiceObj.tarjetaNombre})` : ''}`,
                 clasificacion: 'Materia Prima',
                 monto: invoiceObj.total,
                 tipoPago: invoiceObj.tipoPago,
@@ -3241,7 +3614,7 @@
                 invoiceId: invoiceObj.id,
                 type: 'salida',
                 date: invoiceObj.fechaRegistro,
-                descripcion: `Factura - ${invoiceObj.proveedor}`,
+                descripcion: `Factura - ${invoiceObj.proveedor}${invoiceObj.tarjetaNombre ? ` (${invoiceObj.tarjetaNombre})` : ''}`,
                 clasificacion: 'Materia Prima',
                 monto: invoiceObj.total,
                 tipoPago: invoiceObj.tipoPago,
@@ -3289,6 +3662,7 @@
                     <div><span class="text-slate-400 block">Proveedor</span><strong class="text-slate-800">${esc(inv.proveedor)}</strong></div>
                     <div><span class="text-slate-400 block">Lugar</span><strong class="text-slate-800">${esc(inv.lugar)}</strong></div>
                     <div><span class="text-slate-400 block">Tipo de Pago</span><strong class="text-slate-800">${esc(inv.tipoPago)}</strong></div>
+                    ${inv.tarjetaNombre ? `<div><span class="text-slate-400 block">Tarjeta</span><strong class="text-purple-700">${esc(inv.tarjetaNombre)}</strong></div>` : ''}
                     ${inv.fechaPago ? `<div><span class="text-slate-400 block">Fecha de Pago</span><strong class="text-brand-700">${formatDateDisplay(inv.fechaPago)}</strong></div>` : ''}
                 </div>
                 <div class="overflow-x-auto rounded-xl border border-slate-200">
@@ -3352,9 +3726,23 @@
         });
     }
 
-    // =========================================================================
+// =========================================================================
     // 11. MÓDULO 3: INVENTARIO (LOTES POR FECHA, HISTORIAL DE PRECIOS Y AJUSTE)
     // =========================================================================
+    let invAdjState = {
+        mode: 'general', // 'general' | 'daily_sale'
+        dailySubTab: 'create', // 'create' | 'return'
+        sheetName: '',
+        draftCarried: {}, // { [articulo]: cantidadALlevar }
+        selectedSheetId: null
+    };
+
+    function getDailySaleSheets() {
+        const data = getData();
+        if (!Array.isArray(data.dailySaleSheets)) data.dailySaleSheets = [];
+        return data.dailySaleSheets;
+    }
+
     function getInventorySummary() {
         const data = getData();
         const map = {};
@@ -4098,53 +4486,284 @@
         return base;
     }
 
+    function deductLotsFifo(data, articulo, qtyToDeduct) {
+        let toDeduct = +Math.max(0, Number(qtyToDeduct) || 0).toFixed(4);
+        if (toDeduct <= 0) return;
+
+        const lots = data.inventoryLots
+            .map((lot, origIdx) => ({ lot, origIdx }))
+            .filter(x => x.lot.articulo === articulo && x.lot.remainingQty > 0)
+            .sort((a, b) => a.lot.date.localeCompare(b.lot.date) || a.origIdx - b.origIdx)
+            .map(x => x.lot);
+
+        for (const lot of lots) {
+            if (toDeduct <= 0) break;
+            const take = Math.min(lot.remainingQty, toDeduct);
+            lot.remainingQty = +(lot.remainingQty - take).toFixed(4);
+            if (lot.remainingQty < 0.0001) lot.remainingQty = 0;
+            toDeduct = +(toDeduct - take).toFixed(4);
+        }
+    }
+
+    function setInvAdjMode(mode) {
+        invAdjState.mode = mode;
+        const summary = getInventorySummary();
+        renderInventoryAdjustmentModalInner(summary);
+    }
+
+    function setDailySubTab(tab) {
+        invAdjState.dailySubTab = tab;
+        const summary = getInventorySummary();
+        renderInventoryAdjustmentModalInner(summary);
+    }
+
+    function syncDraftCarriedFromDom() {
+        const inputs = document.querySelectorAll('.carry-qty-input');
+        inputs.forEach(inp => {
+            const art = inp.dataset.article;
+            const val = inp.value.trim();
+            if (val === '') {
+                delete invAdjState.draftCarried[art];
+            } else {
+                const num = parseFloat(val);
+                if (!isNaN(num) && num > 0) {
+                    invAdjState.draftCarried[art] = num;
+                } else {
+                    delete invAdjState.draftCarried[art];
+                }
+            }
+        });
+        const nameInput = document.getElementById('daily-sheet-name');
+        if (nameInput) invAdjState.sheetName = nameInput.value;
+    }
+
+    function toggleDraftArticle(encodedArticle, checked) {
+        syncDraftCarriedFromDom();
+        const art = decodeURIComponent(encodedArticle);
+        if (checked) {
+            if (!(art in invAdjState.draftCarried)) {
+                invAdjState.draftCarried[art] = '';
+            }
+        } else {
+            delete invAdjState.draftCarried[art];
+        }
+        renderInventoryAdjustmentModalInner(getInventorySummary());
+    }
+
+    function onDraftCarryQtyInput(encodedArticle, rawVal) {
+        const art = decodeURIComponent(encodedArticle);
+        const trimmed = rawVal.trim();
+        if (trimmed === '') {
+            invAdjState.draftCarried[art] = '';
+        } else {
+            const num = parseFloat(trimmed);
+            invAdjState.draftCarried[art] = isNaN(num) ? '' : Math.max(0, num);
+        }
+    }
+
+    function onSelectSavedSheet(sheetId) {
+        invAdjState.selectedSheetId = sheetId || null;
+        renderInventoryAdjustmentModalInner(getInventorySummary());
+    }
+
+    function previewSheetReturnRow(idx, carriedQty, unidad, currentStock) {
+        const retInput = document.getElementById(`ret-qty-${idx}`);
+        const soldEl = document.getElementById(`ret-sold-${idx}`);
+        const warnEl = document.getElementById(`ret-warn-${idx}`);
+        if (!retInput || !soldEl) return;
+
+        const raw = retInput.value.trim();
+        if (raw === '') {
+            soldEl.textContent = 'Pendiente de indicar cuánto regresó';
+            soldEl.className = 'text-[11px] text-slate-400';
+            if (warnEl) warnEl.classList.add('hidden');
+            return;
+        }
+
+        const returned = parseFloat(raw);
+        if (isNaN(returned) || returned < 0) {
+            soldEl.textContent = 'Cantidad inválida';
+            soldEl.className = 'text-[11px] font-bold text-rose-600';
+            return;
+        }
+
+        const sold = +(carriedQty - returned).toFixed(4);
+        if (sold < 0) {
+            soldEl.textContent = `Regresó ${Math.abs(sold)} ${unidad} más de lo que te llevaste`;
+            soldEl.className = 'text-[11px] font-bold text-emerald-700';
+        } else {
+            soldEl.textContent = `Consumido / vendido hoy: ${sold} ${unidad}`;
+            soldEl.className = 'text-[11px] font-bold text-amber-700';
+        }
+
+        if (warnEl) {
+            if (sold > currentStock) {
+                warnEl.textContent = `Aviso: el consumo (${sold} ${unidad}) supera la existencia actual (${currentStock} ${unidad}); se descontará lo disponible.`;
+                warnEl.classList.remove('hidden');
+            } else {
+                warnEl.classList.add('hidden');
+            }
+        }
+    }
+
+    async function saveDailySaleSheet() {
+        syncDraftCarriedFromDom();
+        const summary = getInventorySummary();
+        const summaryMap = Object.fromEntries(summary.map(s => [s.articulo, s]));
+        const dateVal = document.getElementById('inv-adjust-date')?.value || todayStr();
+        const customName = (document.getElementById('daily-sheet-name')?.value || '').trim();
+
+        const items = Object.entries(invAdjState.draftCarried)
+            .map(([articulo, qty]) => {
+                const carriedQty = parseFloat(qty);
+                if (!summaryMap[articulo] || isNaN(carriedQty) || carriedQty <= 0) return null;
+                return {
+                    articulo,
+                    unidad: summaryMap[articulo].unidad,
+                    carriedQty
+                };
+            })
+            .filter(Boolean);
+
+        if (items.length === 0) {
+            showToast('Selecciona al menos un artículo e indica cuánto te llevaste (mayor a 0).', 'warning');
+            return;
+        }
+
+        const data = getData();
+        if (!Array.isArray(data.dailySaleSheets)) data.dailySaleSheets = [];
+
+        const sheet = {
+            id: uid(),
+            name: customName || `Cuadro Venta ${formatDateDisplay(dateVal)}`,
+            date: dateVal,
+            createdAt: new Date().toISOString(),
+            items
+        };
+
+        data.dailySaleSheets.unshift(sheet);
+        invAdjState.draftCarried = {};
+        invAdjState.sheetName = '';
+        invAdjState.selectedSheetId = sheet.id;
+        invAdjState.dailySubTab = 'return';
+
+        logActivity('Inventario', 'CREAR', `Guardó cuadro de venta diaria "${sheet.name}" con ${items.length} artículo(s)`);
+        await persistState();
+        showToast(`Cuadro "${sheet.name}" guardado. Al terminar el día podrás cerrarlo indicando cuánto regresó.`, 'success');
+        renderInventoryAdjustmentModalInner(getInventorySummary());
+    }
+
+    async function deleteDailySaleSheet(sheetId) {
+        const data = getData();
+        if (!Array.isArray(data.dailySaleSheets)) return;
+        const target = data.dailySaleSheets.find(s => s.id === sheetId);
+        data.dailySaleSheets = data.dailySaleSheets.filter(s => s.id !== sheetId);
+        if (invAdjState.selectedSheetId === sheetId) {
+            invAdjState.selectedSheetId = data.dailySaleSheets[0]?.id || null;
+        }
+        logActivity('Inventario', 'ELIMINAR', `Eliminó cuadro de venta diaria "${target?.name || sheetId}" sin aplicar descuentos`);
+        await persistState();
+        showToast('Cuadro guardado eliminado.', 'info');
+        renderInventoryAdjustmentModalInner(getInventorySummary());
+    }
+
     function previewFifoAdjustment(inputEl) {
         const idx = inputEl.dataset.idx;
         const summary = getInventorySummary();
         const item = summary.find(s => s.articulo === inputEl.dataset.article);
         const box = document.getElementById(`fifo-preview-${idx}`);
-        if (!item || !box) return;
+        const consumedEl = document.getElementById(`consumed-preview-${idx}`);
+        if (!item) return;
+
+        const current = parseFloat(inputEl.dataset.current) || 0;
+        const rawVal = inputEl.value.trim();
+
+        if (consumedEl) {
+            if (rawVal === '') {
+                consumedEl.textContent = 'Deja vacío si no ajustarás este artículo';
+                consumedEl.className = 'text-[11px] text-slate-400';
+            } else {
+                const realQty = parseFloat(rawVal);
+                if (isNaN(realQty) || realQty < 0) {
+                    consumedEl.textContent = 'Cantidad inválida';
+                    consumedEl.className = 'text-[11px] font-semibold text-rose-600';
+                } else if (realQty < current) {
+                    const diff = +(current - realQty).toFixed(4);
+                    consumedEl.textContent = `Salida / consumo: -${diff} ${item.unidad}`;
+                    consumedEl.className = 'text-[11px] font-bold text-amber-700';
+                } else if (realQty > current) {
+                    const diff = +(realQty - current).toFixed(4);
+                    consumedEl.textContent = `Ingreso por ajuste: +${diff} ${item.unidad}`;
+                    consumedEl.className = 'text-[11px] font-bold text-emerald-700';
+                } else {
+                    consumedEl.textContent = 'Igual a la existencia actual (0 cambio)';
+                    consumedEl.className = 'text-[11px] text-slate-500';
+                }
+            }
+        }
+
+        if (!box) return;
         const activeLots = item.lots.filter(l => l.remainingQty > 0);
-        const realQty = parseFloat(inputEl.value);
+        if (rawVal === '') {
+            box.innerHTML = computeFifoPreviewHtml(activeLots, item.totalQty, item.totalQty, item.unidad);
+            return;
+        }
+        const realQty = parseFloat(rawVal);
+        if (isNaN(realQty) || realQty < 0) {
+            box.innerHTML = '';
+            return;
+        }
         box.innerHTML = computeFifoPreviewHtml(activeLots, item.totalQty, realQty, item.unidad);
     }
 
     function renderInventoryAdjustmentModalInner(summary) {
-        const html = `
-            <form id="inv-adjust-form" class="space-y-4">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-100">
-                    <p class="text-xs text-slate-500">
-                        Indica la <b>cantidad física real</b> de cada artículo. Si disminuye, se descontará del lote más antiguo (PEPS) y se registrará como consumo en la fecha elegida.
-                    </p>
-                    <div class="shrink-0">
-                        <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Fecha de Consumo / Ajuste *</label>
-                        <input type="date" id="inv-adjust-date" required value="${todayStr()}"
-                            class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white outline-none focus:border-brand-500">
-                    </div>
-                </div>
-                <div class="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden max-h-96 overflow-y-auto">
+        const isDaily = invAdjState.mode === 'daily_sale';
+        const savedSheets = getDailySaleSheets();
+        const summaryMap = Object.fromEntries(summary.map(s => [s.articulo, s]));
+
+        // Limpiar borradores de artículos que ya no existan en inventario
+        Object.keys(invAdjState.draftCarried).forEach(art => {
+            if (!summaryMap[art]) delete invAdjState.draftCarried[art];
+        });
+
+        const generalTabHtml = `
+            <div class="space-y-3">
+                <p class="text-xs text-slate-500">
+                    Compara la <b>Cantidad Existente</b> con la <b>Nueva Cantidad</b> que deseas dejar. Solo se modificarán los artículos donde escribas un valor.
+                </p>
+                <div id="general-adj-list" class="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden max-h-96 overflow-y-auto">
                     ${summary.map((item, idx) => {
                         const activeLots = item.lots.filter(l => l.remainingQty > 0);
                         return `
-                            <div class="p-3.5 bg-white space-y-2">
-                                <div class="flex items-center justify-between gap-4">
-                                    <div>
-                                        <p class="text-sm font-bold text-slate-800">${esc(item.articulo)}</p>
-                                        <p class="text-xs text-slate-500">En sistema: <b>${item.totalQty} ${esc(item.unidad)}</b></p>
+                            <div class="p-3.5 bg-white space-y-2.5">
+                                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                    <div class="min-w-0">
+                                        <p class="text-sm font-bold text-slate-800 truncate">${esc(item.articulo)}</p>
+                                        <p id="consumed-preview-${idx}" class="text-[11px] text-slate-400">Deja vacío si no ajustarás este artículo</p>
                                     </div>
-                                    <div class="flex items-center gap-2">
-                                        <input type="number" step="any" min="0"
-                                            data-idx="${idx}"
-                                            data-article="${esc(item.articulo)}"
-                                            data-current="${item.totalQty}"
-                                            data-unit="${esc(item.unidad)}"
-                                            data-price="${item.lastPrice}"
-                                            value="${item.totalQty}"
-                                            oninput="previewFifoAdjustment(this)"
-                                            class="adj-input w-28 px-3 py-2 rounded-xl border border-slate-200 text-sm text-right font-bold focus:border-brand-500 outline-none">
-                                        <span class="text-xs text-slate-500 w-14">${esc(item.unidad)}</span>
+
+                                    <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+                                        <div class="w-28">
+                                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Existente</label>
+                                            <div class="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 text-right">
+                                                ${item.totalQty} <span class="text-[10px] font-semibold text-slate-500">${esc(item.unidad)}</span>
+                                            </div>
+                                        </div>
+                                        <div class="w-32">
+                                            <label class="block text-[10px] font-bold uppercase text-brand-600 mb-0.5">Nueva Cantidad</label>
+                                            <input type="number" step="any" min="0"
+                                                data-idx="${idx}"
+                                                data-article="${esc(item.articulo)}"
+                                                data-current="${item.totalQty}"
+                                                data-unit="${esc(item.unidad)}"
+                                                data-price="${item.lastPrice}"
+                                                placeholder="Ej. ${item.totalQty}"
+                                                oninput="previewFifoAdjustment(this)"
+                                                class="adj-input w-full px-2.5 py-1.5 rounded-xl border border-brand-300 text-sm text-right font-bold bg-white focus:border-brand-500 outline-none">
+                                        </div>
                                     </div>
                                 </div>
+
                                 <div id="fifo-preview-${idx}" class="flex flex-wrap gap-1.5 text-[10px]">
                                     ${computeFifoPreviewHtml(activeLots, item.totalQty, item.totalQty, item.unidad)}
                                 </div>
@@ -4152,26 +4771,281 @@
                         `;
                     }).join('')}
                 </div>
+            </div>
+        `;
+
+        const draftEntries = Object.entries(invAdjState.draftCarried);
+        const createSubHtml = `
+            <div class="space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-amber-50/70 border border-amber-200 rounded-2xl p-3.5">
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-amber-900 mb-1">Nombre del Cuadro (Opcional)</label>
+                        <input type="text" id="daily-sheet-name" value="${esc(invAdjState.sheetName)}"
+                            oninput="invAdjState.sheetName = this.value"
+                            placeholder="Ej. Jornada Mañana / Ruta / Dobladas"
+                            class="w-full px-3 py-1.5 rounded-xl border border-amber-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-amber-500">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-amber-900 mb-1">1. Selecciona Artículos a Llevar</label>
+                        <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pt-0.5">
+                            ${summary.map(item => {
+                                const checked = item.articulo in invAdjState.draftCarried;
+                                return `
+                                    <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs cursor-pointer transition ${checked ? 'bg-amber-600 text-white border-amber-600 font-semibold' : 'bg-white text-slate-700 border-slate-200 hover:border-amber-300'}">
+                                        <input type="checkbox" ${checked ? 'checked' : ''}
+                                            onchange="toggleDraftArticle(decodeURIComponent('${encodeURIComponent(item.articulo)}'), this.checked)"
+                                            class="rounded border-slate-300">
+                                        <span>${esc(item.articulo)} <b class="opacity-80">(${item.totalQty} ${esc(item.unidad)})</b></span>
+                                    </label>
+                                `;
+                            }).join('')}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="space-y-2">
+                    <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700">
+                        2. Indica cuánto te llevas de cada artículo seleccionado
+                    </h4>
+                    ${draftEntries.length === 0 ? `
+                        <div class="border border-dashed border-slate-300 rounded-2xl p-6 text-center text-xs text-slate-400 bg-slate-50/50">
+                            Marca los artículos que llevarás hoy para asignar la cantidad que te llevas y guardar el cuadro.
+                        </div>
+                    ` : `
+                        <div class="divide-y divide-slate-100 border border-amber-200 rounded-2xl overflow-hidden max-h-64 overflow-y-auto">
+                            ${draftEntries.map(([art, qty]) => {
+                                const item = summaryMap[art];
+                                if (!item) return '';
+                                return `
+                                    <div class="p-3 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                        <div>
+                                            <p class="text-sm font-bold text-slate-800">${esc(art)}</p>
+                                            <p class="text-[11px] text-slate-500">Existencia actual: <b>${item.totalQty} ${esc(item.unidad)}</b></p>
+                                        </div>
+                                        <div class="flex items-center gap-2">
+                                            <label class="text-[11px] font-bold text-amber-800">Me llevo:</label>
+                                            <input type="number" step="any" min="0" value="${qty === '' ? '' : esc(String(qty))}"
+                                                placeholder="0"
+                                                data-article="${esc(art)}"
+                                                oninput="onDraftCarryQtyInput(decodeURIComponent('${encodeURIComponent(art)}'), this.value)"
+                                                class="carry-qty-input w-28 px-2.5 py-1.5 rounded-xl border border-amber-300 text-sm text-right font-bold bg-white focus:border-amber-500 outline-none">
+                                            <span class="text-xs text-slate-500 w-14">${esc(item.unidad)}</span>
+                                        </div>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    `}
+                </div>
+
+                <div class="flex justify-end">
+                    <button type="button" onclick="saveDailySaleSheet()"
+                        class="px-4 py-2.5 rounded-xl text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 shadow-sm flex items-center gap-1.5">
+                        <i class="ph ph-floppy-disk text-base"></i> Guardar Cuadro de Venta Diaria
+                    </button>
+                </div>
+            </div>
+        `;
+
+        const activeSheet = savedSheets.find(s => s.id === invAdjState.selectedSheetId) || savedSheets[0] || null;
+        if (activeSheet && invAdjState.selectedSheetId !== activeSheet.id) {
+            invAdjState.selectedSheetId = activeSheet.id;
+        }
+
+        const returnSubHtml = `
+            <div class="space-y-4">
+                ${savedSheets.length === 0 ? `
+                    <div class="border border-dashed border-slate-300 rounded-2xl p-6 text-center space-y-2 bg-slate-50/50">
+                        <p class="text-xs font-semibold text-slate-600">No tienes cuadros de venta diaria guardados.</p>
+                        <p class="text-[11px] text-slate-400">Ve a <b>Armar y Guardar Cuadro</b> para indicar cuánto te llevas al iniciar el día.</p>
+                    </div>
+                ` : `
+                    <div class="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div class="flex-1">
+                            <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Selecciona el Cuadro Guardado a Cerrar</label>
+                            <select id="saved-sheet-select" onchange="onSelectSavedSheet(this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none focus:border-brand-500">
+                                ${savedSheets.map(s => `
+                                    <option value="${esc(s.id)}" ${activeSheet && s.id === activeSheet.id ? 'selected' : ''}>
+                                        ${esc(s.name)} (${formatDateDisplay(s.date)} · ${s.items.length} artículo(s))
+                                    </option>
+                                `).join('')}
+                            </select>
+                        </div>
+                        ${activeSheet ? `
+                            <button type="button" onclick="deleteDailySaleSheet('${esc(activeSheet.id)}')"
+                                class="px-3 py-2 rounded-xl text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 self-end">
+                                Eliminar cuadro
+                            </button>
+                        ` : ''}
+                    </div>
+
+                    ${activeSheet ? `
+                        <div class="divide-y divide-slate-100 border border-brand-200 rounded-2xl overflow-hidden max-h-72 overflow-y-auto">
+                            ${activeSheet.items.map((rowItem, idx) => {
+                                const currentStock = summaryMap[rowItem.articulo]?.totalQty ?? 0;
+                                const unit = summaryMap[rowItem.articulo]?.unidad || rowItem.unidad || '';
+                                return `
+                                    <div class="p-3.5 bg-white space-y-1.5">
+                                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                            <div>
+                                                <p class="text-sm font-bold text-slate-800">${esc(rowItem.articulo)}</p>
+                                                <p class="text-xs text-slate-500">
+                                                    Te llevaste: <b class="text-amber-700">${rowItem.carriedQty} ${esc(unit)}</b> · En sistema: <b>${currentStock} ${esc(unit)}</b>
+                                                </p>
+                                                <p id="ret-sold-${idx}" class="text-[11px] text-slate-400">Pendiente de indicar cuánto regresó</p>
+                                            </div>
+                                            <div class="w-36 shrink-0">
+                                                <label class="block text-[10px] font-bold uppercase text-brand-600 mb-0.5">Cuánto Regresó</label>
+                                                <input type="number" step="any" min="0" id="ret-qty-${idx}"
+                                                    data-article="${esc(rowItem.articulo)}"
+                                                    data-carried="${rowItem.carriedQty}"
+                                                    data-unit="${esc(unit)}"
+                                                    placeholder="Ej. 0"
+                                                    oninput="previewSheetReturnRow(${idx}, ${rowItem.carriedQty}, '${esc(unit)}', ${currentStock})"
+                                                    class="sheet-return-input w-full px-2.5 py-1.5 rounded-xl border border-brand-300 text-sm text-right font-bold bg-white focus:border-brand-500 outline-none">
+                                            </div>
+                                        </div>
+                                        <p id="ret-warn-${idx}" class="hidden text-[11px] font-semibold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-lg"></p>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    ` : ''}
+                `}
+            </div>
+        `;
+
+        const dailySaleTabHtml = `
+            <div class="space-y-4">
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" onclick="setDailySubTab('create')"
+                        class="px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${invAdjState.dailySubTab === 'create' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'}">
+                        <i class="ph ph-plus-circle text-sm"></i> Armar y Guardar Cuadro
+                    </button>
+                    <button type="button" onclick="setDailySubTab('return')"
+                        class="px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${invAdjState.dailySubTab === 'return' ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
+                        <i class="ph ph-check-square-offset text-sm"></i> Cerrar Cuadro Guardado (${savedSheets.length})
+                    </button>
+                </div>
+
+                ${invAdjState.dailySubTab === 'return' ? returnSubHtml : createSubHtml}
+            </div>
+        `;
+
+        const showSubmitButton = !isDaily || (invAdjState.dailySubTab === 'return' && Boolean(activeSheet));
+        const submitLabel = isDaily ? 'Registrar Regreso y Aplicar Ajuste' : 'Aplicar Ajuste';
+
+        const html = `
+            <form id="inv-adjust-form" class="space-y-4">
+                <!-- Selector de Modo + Fecha -->
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" onclick="setInvAdjMode('general')"
+                            class="px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${!isDaily ? 'bg-brand-600 text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
+                            <i class="ph ph-list-checks text-base"></i> Ajuste General
+                        </button>
+                        <button type="button" onclick="setInvAdjMode('daily_sale')"
+                            class="px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${isDaily ? 'bg-amber-600 text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
+                            <i class="ph ph-tote text-base"></i> Ajuste por Venta Diaria
+                        </button>
+                    </div>
+
+                    <div class="shrink-0">
+                        <label class="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">Fecha de Consumo / Ajuste *</label>
+                        <input type="date" id="inv-adjust-date" required value="${todayStr()}"
+                            class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white outline-none focus:border-brand-500">
+                    </div>
+                </div>
+
+                ${isDaily ? dailySaleTabHtml : generalTabHtml}
+
                 <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
                     <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
-                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">Aplicar Ajuste</button>
+                    ${showSubmitButton ? `
+                        <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">
+                            ${submitLabel}
+                        </button>
+                    ` : ''}
                 </div>
             </form>
         `;
-        openModal('Ajuste Manual de Inventario (Automático por Lotes)', html, 'max-w-2xl');
+
+        openModal(
+            isDaily
+                ? 'Ajuste de Inventario por Venta Diaria (PEPS)'
+                : 'Ajuste Manual de Inventario (Automático por Lotes)',
+            html,
+            'max-w-2xl'
+        );
 
         document.getElementById('inv-adjust-form').onsubmit = async (e) => {
             e.preventDefault();
             const data = getData();
             if (!Array.isArray(data.inventoryMovements)) data.inventoryMovements = [];
             const adjDate = document.getElementById('inv-adjust-date').value || todayStr();
-            const inputs = document.querySelectorAll('.adj-input');
+
+            if (isDaily) {
+                if (invAdjState.dailySubTab !== 'return' || !activeSheet) return;
+
+                const returnInputs = Array.from(document.querySelectorAll('.sheet-return-input'));
+                let processedCount = 0;
+
+                returnInputs.forEach(inp => {
+                    const rawVal = inp.value.trim();
+                    if (rawVal === '') return;
+
+                    const returnedQty = parseFloat(rawVal);
+                    if (isNaN(returnedQty) || returnedQty < 0) return;
+
+                    const articulo = inp.dataset.article;
+                    const carriedQty = parseFloat(inp.dataset.carried) || 0;
+                    const unidad = inp.dataset.unit;
+                    const consumedAmount = +(carriedQty - returnedQty).toFixed(4);
+
+                    processedCount++;
+                    if (consumedAmount > 0) {
+                        data.inventoryMovements.push({
+                            id: uid(),
+                            date: adjDate,
+                            articulo,
+                            qtyConsumed: consumedAmount,
+                            unidad,
+                            type: 'venta_diaria',
+                            sheetName: activeSheet.name
+                        });
+                        deductLotsFifo(data, articulo, consumedAmount);
+                    }
+                });
+
+                if (processedCount === 0) {
+                    showToast('Indica cuánto regresó en al menos un artículo del cuadro para cerrar.', 'warning');
+                    return;
+                }
+
+                data.dailySaleSheets = getDailySaleSheets().filter(s => s.id !== activeSheet.id);
+                invAdjState.selectedSheetId = data.dailySaleSheets[0]?.id || null;
+                invAdjState.dailySubTab = data.dailySaleSheets.length > 0 ? 'return' : 'create';
+
+                logActivity('Inventario', 'MODIFICAR', `Cerró cuadro de venta diaria "${activeSheet.name}" en ${processedCount} artículo(s)`);
+                await persistState();
+                showToast(`Cuadro "${activeSheet.name}" cerrado e inventario actualizado.`, 'success');
+                closeModal();
+                renderInventoryModule();
+                return;
+            }
+
+            // Modo Ajuste General
+            const inputs = document.querySelectorAll('#general-adj-list .adj-input');
             let changed = 0;
 
             inputs.forEach(inp => {
+                const rawVal = inp.value.trim();
+                if (rawVal === '') return; // No modificar artículos dejados en blanco
+
                 const articulo = inp.dataset.article;
                 const current = parseFloat(inp.dataset.current) || 0;
-                const realQty = parseFloat(inp.value);
+                const realQty = parseFloat(rawVal);
                 const unidad = inp.dataset.unit;
                 const price = parseFloat(inp.dataset.price) || 0;
                 if (isNaN(realQty) || realQty < 0 || realQty === current) return;
@@ -4196,20 +5070,7 @@
                     });
                 } else if (realQty < current) {
                     // Descontar usando PEPS estricto: del lote más antiguo al más reciente (fecha y orden de ingreso)
-                    let toDeduct = +(current - realQty).toFixed(4);
-                    const lots = data.inventoryLots
-                        .map((lot, origIdx) => ({ lot, origIdx }))
-                        .filter(x => x.lot.articulo === articulo && x.lot.remainingQty > 0)
-                        .sort((a, b) => a.lot.date.localeCompare(b.lot.date) || a.origIdx - b.origIdx)
-                        .map(x => x.lot);
-
-                    for (const lot of lots) {
-                        if (toDeduct <= 0) break;
-                        const take = Math.min(lot.remainingQty, toDeduct);
-                        lot.remainingQty = +(lot.remainingQty - take).toFixed(4);
-                        if (lot.remainingQty < 0.0001) lot.remainingQty = 0;
-                        toDeduct = +(toDeduct - take).toFixed(4);
-                    }
+                    deductLotsFifo(data, articulo, +(current - realQty).toFixed(4));
                 } else {
                     // Agregar lote por ajuste positivo
                     const diff = +(realQty - current).toFixed(4);
@@ -4233,15 +5094,34 @@
                 logActivity('Inventario', 'MODIFICAR', `Realizó ajuste manual por lotes (PEPS) en ${changed} artículo(s)`);
                 await persistState();
                 showToast(`Inventario ajustado por lotes (${changed} artículo(s) actualizados).`, 'success');
+            } else {
+                showToast('No se detectaron cambios en las cantidades ingresadas.', 'info');
             }
+
             closeModal();
             renderInventoryModule();
         };
     }
 
-    // =========================================================================
+// =========================================================================
     // 12. MÓDULO 4: INGRESOS Y SALIDAS (PERIODOS, TABLAS, METAS Y FLUJO NETO)
     // =========================================================================
+    let cfAuditState = {
+        open: false,
+        periodRef: 'active', // 'active' | 'custom' | period.id
+        startDate: '',
+        endDate: '',
+        flowType: 'all', // 'all' | 'ingreso' | 'salida'
+        descripcion: '',
+        clasificacion: '',
+        tipoPago: '',
+        estado: ''
+    };
+
+    let cfCapitalState = {
+        selectedPartnerId: ''
+    };
+
     function getActivePeriod() {
         const data = getData();
         let p = data.periods.find(x => x.id === data.activePeriodId);
@@ -4299,13 +5179,83 @@
         return rows.sort((a, b) => a.date.localeCompare(b.date));
     }
 
-    function renderCashflowModule() {
-        const data = getData();
-        const container = document.getElementById('module-content');
-        const period = getActivePeriod();
-        if (!period) return;
+    function ensureCapitalStructures(data) {
+        if (!Array.isArray(data.capitalContributions)) data.capitalContributions = [];
+        if (!Array.isArray(data.capitalUsages)) data.capitalUsages = [];
+        if (!Array.isArray(data.investmentPartners)) data.investmentPartners = [];
 
-        // Filtrar ingresos y salidas dentro del rango de fechas del periodo activo
+        // Sincronizar socios existentes a partir de aportes previos si aún no están en el catálogo
+        data.capitalContributions.forEach(c => {
+            const name = (c.contributorName || '').trim();
+            if (!name) return;
+            const exists = data.investmentPartners.some(p => p.name.toLowerCase() === name.toLowerCase());
+            if (!exists) {
+                data.investmentPartners.push({
+                    id: c.partnerId || uid(),
+                    name,
+                    role: c.contributorRole || 'Propietario',
+                    defaultParticipation: c.participationPct ?? ''
+                });
+            }
+        });
+    }
+
+    function getCapitalContributionsForRange(startDate, endDate) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        return data.capitalContributions
+            .filter(c => (!startDate || c.date >= startDate) && (!endDate || c.date <= endDate))
+            .sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    function getCapitalUsagesForRange(startDate, endDate) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        return data.capitalUsages
+            .filter(u => (!startDate || u.date >= startDate) && (!endDate || u.date <= endDate))
+            .sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    function getCapitalSummaryMetrics(periodStart, periodEnd) {
+        const data = getData();
+        ensureCapitalStructures(data);
+
+        const allContributions = [...data.capitalContributions].sort((a, b) => a.date.localeCompare(b.date));
+        const allUsages = [...data.capitalUsages].sort((a, b) => a.date.localeCompare(b.date));
+
+        const totalContributedAll = +allContributions.reduce((s, c) => s + (Number(c.amount) || 0), 0).toFixed(2);
+        const totalUsedAll = +allUsages.reduce((s, u) => s + (Number(u.amount) || 0), 0).toFixed(2);
+        const availableCapitalAll = +Math.max(0, totalContributedAll - totalUsedAll).toFixed(2);
+
+        const contributedInPeriod = +allContributions
+            .filter(c => c.date >= periodStart && c.date <= periodEnd)
+            .reduce((s, c) => s + (Number(c.amount) || 0), 0).toFixed(2);
+
+        const usedInPeriod = +allUsages
+            .filter(u => u.date >= periodStart && u.date <= periodEnd)
+            .reduce((s, u) => s + (Number(u.amount) || 0), 0).toFixed(2);
+
+        const contributedUpToEnd = +allContributions
+            .filter(c => c.date <= periodEnd)
+            .reduce((s, c) => s + (Number(c.amount) || 0), 0).toFixed(2);
+        const usedUpToEnd = +allUsages
+            .filter(u => u.date <= periodEnd)
+            .reduce((s, u) => s + (Number(u.amount) || 0), 0).toFixed(2);
+        const availableUpToEnd = +Math.max(0, contributedUpToEnd - usedUpToEnd).toFixed(2);
+
+        return {
+            allContributions,
+            allUsages,
+            totalContributedAll,
+            totalUsedAll,
+            availableCapitalAll,
+            contributedInPeriod,
+            usedInPeriod,
+            availableUpToEnd
+        };
+    }
+
+    function getPeriodCashflowTotals(data, period) {
         const ingresos = data.cashflowEntries
             .filter(e => e.type === 'ingreso' && e.date >= period.startDate && e.date <= period.endDate)
             .sort((a, b) => a.date.localeCompare(b.date));
@@ -4316,17 +5266,529 @@
         const autoSalidas = getAutoInstallmentExitsForRange(period.startDate, period.endDate);
         const salidas = [...manualSalidas, ...autoSalidas].sort((a, b) => a.date.localeCompare(b.date));
 
-        // Aportes a Metas y Proyectos dentro del periodo activo
         const metasPeriodo = getAutoGoalContributionsForRange(period.startDate, period.endDate);
+        const capMetrics = getCapitalSummaryMetrics(period.startDate, period.endDate);
+        const capitalPeriodo = capMetrics.allContributions.filter(c => c.date >= period.startDate && c.date <= period.endDate);
+        const usagesPeriodo = capMetrics.allUsages.filter(u => u.date >= period.startDate && u.date <= period.endDate);
 
         const totalIngresos = ingresos.reduce((s, e) => s + (Number(e.monto) || 0), 0);
         const totalSalidas = salidas.reduce((s, e) => s + (Number(e.monto) || 0), 0);
         const totalMetas = metasPeriodo.reduce((s, e) => s + (Number(e.monto) || 0), 0);
-        const flujoNeto = totalIngresos - totalSalidas - totalMetas;
+
+        const flujoNeto = +(totalIngresos - totalSalidas - totalMetas).toFixed(2);
+        const disponibilidadEfectivo = +(flujoNeto + capMetrics.contributedInPeriod - capMetrics.usedInPeriod).toFixed(2);
+
+        return {
+            ingresos,
+            salidas,
+            metasPeriodo,
+            capMetrics,
+            capitalPeriodo,
+            usagesPeriodo,
+            totalIngresos,
+            totalSalidas,
+            totalMetas,
+            flujoNeto,
+            disponibilidadEfectivo
+        };
+    }
+
+    function ensureAuditFilterDefaults(period) {
+        if (!cfAuditState.startDate || !cfAuditState.endDate) {
+            cfAuditState.startDate = period.startDate;
+            cfAuditState.endDate = period.endDate;
+        }
+    }
+
+    function toggleCashflowAuditTool() {
+        const period = getActivePeriod();
+        if (period) ensureAuditFilterDefaults(period);
+        cfAuditState.open = !cfAuditState.open;
+        renderCashflowModule();
+    }
+
+    function onAuditPeriodSourceChange(refVal) {
+        const data = getData();
+        const activePeriod = getActivePeriod();
+        cfAuditState.periodRef = refVal;
+
+        if (refVal === 'active' && activePeriod) {
+            cfAuditState.startDate = activePeriod.startDate;
+            cfAuditState.endDate = activePeriod.endDate;
+        } else if (refVal !== 'custom') {
+            const found = (data.periods || []).find(p => p.id === refVal);
+            if (found) {
+                cfAuditState.startDate = found.startDate;
+                cfAuditState.endDate = found.endDate;
+            }
+        }
+        renderCashflowModule();
+    }
+
+    function onAuditFilterUpdate(field, value) {
+        cfAuditState[field] = value;
+        if (field === 'startDate' || field === 'endDate') {
+            cfAuditState.periodRef = 'custom';
+        }
+        renderCashflowModule();
+    }
+
+    function resetCashflowAuditFilters() {
+        const activePeriod = getActivePeriod();
+        cfAuditState = {
+            ...cfAuditState,
+            periodRef: 'active',
+            startDate: activePeriod ? activePeriod.startDate : todayStr(),
+            endDate: activePeriod ? activePeriod.endDate : todayStr(),
+            flowType: 'all',
+            descripcion: '',
+            clasificacion: '',
+            tipoPago: '',
+            estado: ''
+        };
+        renderCashflowModule();
+    }
+
+    function buildCashflowAuditToolHtml(data, period) {
+        ensureAuditFilterDefaults(period);
+        const sDate = cfAuditState.startDate <= cfAuditState.endDate ? cfAuditState.startDate : cfAuditState.endDate;
+        const eDate = cfAuditState.startDate <= cfAuditState.endDate ? cfAuditState.endDate : cfAuditState.startDate;
+
+        const rangeIngresos = data.cashflowEntries
+            .filter(e => e.type === 'ingreso' && e.date >= sDate && e.date <= eDate)
+            .map(e => ({ ...e, _kind: 'ingreso' }));
+
+        const rangeManualSalidas = data.cashflowEntries
+            .filter(e => e.type === 'salida' && e.date >= sDate && e.date <= eDate)
+            .map(e => ({ ...e, _kind: 'salida' }));
+
+        const rangeAutoSalidas = getAutoInstallmentExitsForRange(sDate, eDate)
+            .map(e => ({ ...e, _kind: 'salida' }));
+
+        let pool = [];
+        if (cfAuditState.flowType === 'ingreso') {
+            pool = rangeIngresos;
+        } else if (cfAuditState.flowType === 'salida') {
+            pool = [...rangeManualSalidas, ...rangeAutoSalidas];
+        } else {
+            pool = [...rangeIngresos, ...rangeManualSalidas, ...rangeAutoSalidas];
+        }
+
+        const descQuery = (cfAuditState.descripcion || '').trim().toLowerCase();
+        const filtered = pool
+            .filter(item => {
+                if (descQuery && (item.descripcion || '').toLowerCase() !== descQuery && !(item.descripcion || '').toLowerCase().includes(descQuery)) return false;
+                if (cfAuditState.clasificacion && item.clasificacion !== cfAuditState.clasificacion) return false;
+                if (cfAuditState.tipoPago && item.tipoPago !== cfAuditState.tipoPago) return false;
+                if (cfAuditState.estado && (item.estado || '').toLowerCase() !== cfAuditState.estado.toLowerCase()) return false;
+                return true;
+            })
+            .sort((a, b) => a.date.localeCompare(b.date));
+
+        const sumIngresos = filtered.filter(x => x._kind === 'ingreso').reduce((s, x) => s + (Number(x.monto) || 0), 0);
+        const sumSalidas = filtered.filter(x => x._kind === 'salida').reduce((s, x) => s + (Number(x.monto) || 0), 0);
+        const cats = data.catalogs || { clasificaciones: [], tiposPago: [], estados: [], descripciones: [] };
+
+        return `
+            <div class="bg-slate-900 text-slate-100 rounded-3xl border border-slate-700 shadow-sm overflow-hidden">
+                <div class="px-5 py-4 bg-slate-950/70 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2.5">
+                        <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
+                            <i class="ph ph-funnel text-lg"></i>
+                        </div>
+                        <div>
+                            <h3 class="font-bold text-white text-sm">Herramienta de Revisión Detallada por Rango y Filtros</h3>
+                            <p class="text-[11px] text-slate-300">Inspecciona ingresos o salidas por cualquier fecha, periodo actual o anterior y filtra con detalle.</p>
+                        </div>
+                    </div>
+                    <button type="button" onclick="resetCashflowAuditFilters()"
+                        class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 text-indigo-300 border border-slate-700 hover:bg-slate-700 transition">
+                        Restablecer filtros
+                    </button>
+                </div>
+
+                <div class="p-5 space-y-4">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-950/60 p-3.5 rounded-2xl border border-slate-800">
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Base de Periodo</label>
+                            <select onchange="onAuditPeriodSourceChange(this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs font-semibold text-white outline-none focus:border-indigo-500">
+                                <option value="active" ${cfAuditState.periodRef === 'active' ? 'selected' : ''}>Periodo Activo (${esc(period.name)})</option>
+                                ${(data.periods || []).filter(p => p.id !== period.id).map(p => `
+                                    <option value="${esc(p.id)}" ${cfAuditState.periodRef === p.id ? 'selected' : ''}>Anterior: ${esc(p.name)}</option>
+                                `).join('')}
+                                <option value="custom" ${cfAuditState.periodRef === 'custom' ? 'selected' : ''}>Rango Libre Personalizado</option>
+                            </select>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Desde</label>
+                            <input type="date" value="${esc(cfAuditState.startDate)}"
+                                onchange="onAuditFilterUpdate('startDate', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs font-semibold text-white outline-none focus:border-indigo-500">
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Hasta</label>
+                            <input type="date" value="${esc(cfAuditState.endDate)}"
+                                onchange="onAuditFilterUpdate('endDate', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs font-semibold text-white outline-none focus:border-indigo-500">
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Ver Movimientos de</label>
+                            <select onchange="onAuditFilterUpdate('flowType', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-white outline-none focus:border-indigo-500">
+                                <option value="all" ${cfAuditState.flowType === 'all' ? 'selected' : ''}>Ingresos y Salidas</option>
+                                <option value="ingreso" ${cfAuditState.flowType === 'ingreso' ? 'selected' : ''}>Solo Ingresos</option>
+                                <option value="salida" ${cfAuditState.flowType === 'salida' ? 'selected' : ''}>Solo Salidas</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Descripción</label>
+                            <select onchange="onAuditFilterUpdate('descripcion', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white outline-none focus:border-indigo-500">
+                                <option value="">Todas las descripciones</option>
+                                ${(cats.descripciones || []).map(d => `<option value="${esc(d.name)}" ${cfAuditState.descripcion === d.name ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}
+                            </select>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Clasificación</label>
+                            <select onchange="onAuditFilterUpdate('clasificacion', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white outline-none focus:border-indigo-500">
+                                <option value="">Todas las clasificaciones</option>
+                                ${(cats.clasificaciones || []).map(c => `<option value="${esc(c.name)}" ${cfAuditState.clasificacion === c.name ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                                ${cfAuditState.flowType !== 'ingreso' ? `<option value="Cuota de Tarjeta" ${cfAuditState.clasificacion === 'Cuota de Tarjeta' ? 'selected' : ''}>Cuota de Tarjeta</option>` : ''}
+                            </select>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Tipo de Pago</label>
+                            <select onchange="onAuditFilterUpdate('tipoPago', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white outline-none focus:border-indigo-500">
+                                <option value="">Todos los pagos</option>
+                                ${(cats.tiposPago || []).map(t => `<option value="${esc(t.name)}" ${cfAuditState.tipoPago === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+                            </select>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Estado</label>
+                            <select onchange="onAuditFilterUpdate('estado', this.value)"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white outline-none focus:border-indigo-500">
+                                <option value="">Todos los estados</option>
+                                ${(cats.estados || []).map(s => `<option value="${esc(s.name)}" ${cfAuditState.estado.toLowerCase() === s.name.toLowerCase() ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-950/70 border border-slate-800 rounded-2xl px-4 py-2.5 text-xs">
+                        <span class="font-semibold text-slate-200">
+                            Coincidencias: <b>${filtered.length}</b> registro(s) · Del <b>${formatDateDisplay(sDate)}</b> al <b>${formatDateDisplay(eDate)}</b>
+                        </span>
+                        <div class="flex flex-wrap items-center gap-4">
+                            <span class="text-emerald-400 font-bold">Ingresos filtrados: ${formatQ(sumIngresos)}</span>
+                            <span class="text-rose-400 font-bold">Salidas filtradas: ${formatQ(sumSalidas)}</span>
+                        </div>
+                    </div>
+
+                    <div class="overflow-x-auto rounded-2xl border border-slate-800 max-h-96 overflow-y-auto">
+                        <table class="w-full text-xs text-left">
+                            <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800 sticky top-0">
+                                <tr>
+                                    <th class="px-3.5 py-2.5">Fecha</th>
+                                    <th class="px-3.5 py-2.5">Tipo</th>
+                                    <th class="px-3.5 py-2.5">Descripción</th>
+                                    <th class="px-3.5 py-2.5">Clasificación</th>
+                                    <th class="px-3.5 py-2.5">Pago</th>
+                                    <th class="px-3.5 py-2.5">Estado</th>
+                                    <th class="px-3.5 py-2.5">F. Pago</th>
+                                    <th class="px-3.5 py-2.5 text-right">Monto</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-800/80">
+                                ${filtered.length === 0 ? `
+                                    <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No hay movimientos que cumplan con los filtros seleccionados.</td></tr>
+                                ` : filtered.map(r => `
+                                    <tr class="hover:bg-slate-800/50">
+                                        <td class="px-3.5 py-2.5 whitespace-nowrap text-slate-300">${formatDateDisplay(r.date)}</td>
+                                        <td class="px-3.5 py-2.5 whitespace-nowrap">
+                                            <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${r._kind === 'ingreso' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'}">
+                                                ${r._kind === 'ingreso' ? 'Ingreso' : 'Salida'}
+                                            </span>
+                                        </td>
+                                        <td class="px-3.5 py-2.5 font-semibold text-white">${esc(r.descripcion)}</td>
+                                        <td class="px-3.5 py-2.5 text-slate-300">${esc(r.clasificacion)}</td>
+                                        <td class="px-3.5 py-2.5 text-slate-300">${esc(r.tipoPago)}</td>
+                                        <td class="px-3.5 py-2.5 whitespace-nowrap">
+                                            <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${(r.estado || '').toLowerCase() === 'pendiente' ? 'bg-amber-950 text-amber-300 border border-amber-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}">
+                                                ${esc(r.estado)}
+                                            </span>
+                                        </td>
+                                        <td class="px-3.5 py-2.5 whitespace-nowrap text-slate-300">${formatDateDisplay(r.fechaPago)}</td>
+                                        <td class="px-3.5 py-2.5 text-right font-bold whitespace-nowrap ${r._kind === 'ingreso' ? 'text-emerald-400' : 'text-rose-400'}">${formatQ(r.monto)}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    function renderCapitalEvolutionChart(capMetrics) {
+        const canvas = document.getElementById('chart-capital-evolution');
+        if (dashboardCharts.capitalEvolution) {
+            dashboardCharts.capitalEvolution.destroy();
+            dashboardCharts.capitalEvolution = null;
+        }
+        if (!canvas || typeof Chart === 'undefined') return;
+
+        const dateMap = {};
+        capMetrics.allContributions.forEach(c => {
+            if (!dateMap[c.date]) dateMap[c.date] = { added: 0, used: 0 };
+            dateMap[c.date].added = +(dateMap[c.date].added + (Number(c.amount) || 0)).toFixed(2);
+        });
+        capMetrics.allUsages.forEach(u => {
+            if (!dateMap[u.date]) dateMap[u.date] = { added: 0, used: 0 };
+            dateMap[u.date].used = +(dateMap[u.date].used + (Number(u.amount) || 0)).toFixed(2);
+        });
+
+        const sortedDates = Object.keys(dateMap).sort((a, b) => a.localeCompare(b));
+        if (sortedDates.length === 0) return;
+
+        let cumAdded = 0;
+        let cumUsed = 0;
+        let cumAvailable = 0;
+
+        const labels = [];
+        const seriesCumAdded = [];
+        const seriesCumUsed = [];
+        const seriesAvailable = [];
+
+        sortedDates.forEach(d => {
+            cumAdded = +(cumAdded + dateMap[d].added).toFixed(2);
+            cumUsed = +(cumUsed + dateMap[d].used).toFixed(2);
+            cumAvailable = +Math.max(0, cumAdded - cumUsed).toFixed(2);
+            labels.push(formatDateDisplay(d));
+            seriesCumAdded.push(cumAdded);
+            seriesCumUsed.push(cumUsed);
+            seriesAvailable.push(cumAvailable);
+        });
+
+        const gridColor = 'rgba(148, 163, 184, 0.16)';
+        const tickColor = '#e2e8f0';
+
+        dashboardCharts.capitalEvolution = new Chart(canvas, {
+            type: 'line',
+            data: {
+                labels,
+                datasets: [
+                    {
+                        label: 'Inversión Acumulada (Aportes)',
+                        data: seriesCumAdded,
+                        borderColor: '#fbbf24',
+                        backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                        borderWidth: 2.5,
+                        tension: 0.25,
+                        fill: true,
+                        pointRadius: 4,
+                        pointBackgroundColor: '#fbbf24'
+                    },
+                    {
+                        label: 'Fondo Utilizado Acumulado',
+                        data: seriesCumUsed,
+                        borderColor: '#fb7185',
+                        backgroundColor: 'rgba(251, 113, 133, 0.12)',
+                        borderWidth: 2.2,
+                        tension: 0.25,
+                        fill: false,
+                        pointRadius: 4,
+                        pointBackgroundColor: '#fb7185'
+                    },
+                    {
+                        label: 'Saldo de Inversión Disponible',
+                        data: seriesAvailable,
+                        borderColor: '#34d399',
+                        backgroundColor: 'rgba(52, 211, 153, 0.12)',
+                        borderWidth: 2,
+                        borderDash: [5, 4],
+                        tension: 0.25,
+                        fill: false,
+                        pointRadius: 3.5,
+                        pointBackgroundColor: '#34d399'
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        labels: { color: tickColor, font: { size: 11 } }
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: (ctx) => ` ${ctx.dataset.label}: ${formatQ(ctx.parsed.y)}`
+                        }
+                    }
+                },
+                scales: {
+                    x: { grid: { color: gridColor }, ticks: { color: tickColor, font: { size: 10 } } },
+                    y: {
+                        beginAtZero: true,
+                        grid: { color: gridColor },
+                        ticks: { color: tickColor, font: { size: 10 }, callback: (v) => 'Q ' + Number(v).toFixed(0) }
+                    }
+                }
+            }
+        });
+    }
+
+    function selectPartnerForHistory(partnerId) {
+        cfCapitalState.selectedPartnerId = partnerId || '';
+        renderCashflowModule();
+    }
+
+    function buildPartnerHistoryPanelHtml(data, capMetrics) {
+        const partners = data.investmentPartners || [];
+        if (partners.length === 0) {
+            return `
+                <div class="rounded-2xl border border-dashed border-slate-700 p-4 text-xs text-slate-300 bg-slate-950/60">
+                    Aún no has guardado nombres de socios o inversionistas. Usa el botón <b class="text-white">"Socios / Inversionistas"</b> para agregarlos y consultar su historial por periodo.
+                </div>
+            `;
+        }
+
+        const selectedPartner = partners.find(p => p.id === cfCapitalState.selectedPartnerId) || partners[0];
+        if (!cfCapitalState.selectedPartnerId) {
+            cfCapitalState.selectedPartnerId = selectedPartner.id;
+        }
+
+        const partnerContribs = capMetrics.allContributions.filter(c =>
+            c.partnerId === selectedPartner.id ||
+            (c.contributorName || '').trim().toLowerCase() === selectedPartner.name.trim().toLowerCase()
+        );
+
+        const partnerUsages = capMetrics.allUsages.filter(u =>
+            u.partnerId === selectedPartner.id ||
+            (u.partnerName || '').trim().toLowerCase() === selectedPartner.name.trim().toLowerCase()
+        );
+
+        const periods = data.periods || [];
+        const groupedByPeriod = periods.map(per => {
+            const pContribs = partnerContribs.filter(c => c.date >= per.startDate && c.date <= per.endDate);
+            const pUsages = partnerUsages.filter(u => u.date >= per.startDate && u.date <= per.endDate);
+            const sumAdded = pContribs.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+            const sumUsed = pUsages.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+            return {
+                period: per,
+                contribs: pContribs,
+                usages: pUsages,
+                sumAdded,
+                sumUsed
+            };
+        });
+
+        const totalPartnerAdded = partnerContribs.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+        const totalPartnerUsed = partnerUsages.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+
+        return `
+            <div class="rounded-2xl border border-slate-700 bg-slate-950/75 p-4 space-y-3 text-slate-100">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h4 class="text-xs font-bold uppercase tracking-wider text-amber-300">Historial por Socio / Inversionista según Periodo</h4>
+                        <p class="text-[11px] text-slate-300">Haz clic en un nombre para ver sus aportes y usos agrupados por cada periodo creado.</p>
+                    </div>
+                    <div class="text-xs text-right text-slate-200">
+                        <span>Total aportado por <b class="text-white">${esc(selectedPartner.name)}</b>:</span>
+                        <strong class="text-amber-300 ml-1">${formatQ(totalPartnerAdded)}</strong>
+                        ${totalPartnerUsed > 0 ? `<span class="text-rose-300 ml-2">(Asignado/Usado: <b>${formatQ(totalPartnerUsed)}</b>)</span>` : ''}
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap gap-2">
+                    ${partners.map(p => {
+                        const isSel = p.id === selectedPartner.id;
+                        const pSum = capMetrics.allContributions
+                            .filter(c => c.partnerId === p.id || (c.contributorName || '').trim().toLowerCase() === p.name.trim().toLowerCase())
+                            .reduce((s, c) => s + (Number(c.amount) || 0), 0);
+                        return `
+                            <button type="button" onclick="selectPartnerForHistory('${esc(p.id)}')"
+                                class="px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-2 ${isSel ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm font-bold' : 'bg-slate-900 text-slate-200 border-slate-700 hover:border-amber-400'}">
+                                <span>${esc(p.name)}</span>
+                                <span class="px-1.5 py-0.5 rounded text-[10px] ${isSel ? 'bg-slate-950/20 text-slate-950 font-extrabold' : 'bg-slate-800 text-amber-300'}">${formatQ(pSum)}</span>
+                            </button>
+                        `;
+                    }).join('')}
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                    ${groupedByPeriod.map(grp => `
+                        <div class="bg-slate-900 rounded-xl border border-slate-800 p-3 space-y-1.5">
+                            <div class="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                                <div>
+                                    <p class="text-xs font-bold text-white">${esc(grp.period.name)}</p>
+                                    <p class="text-[10px] text-slate-400">${formatDateDisplay(grp.period.startDate)} al ${formatDateDisplay(grp.period.endDate)}</p>
+                                </div>
+                                <span class="text-xs font-extrabold text-amber-300">${formatQ(grp.sumAdded)}</span>
+                            </div>
+                            ${grp.contribs.length === 0 && grp.usages.length === 0 ? `
+                                <p class="text-[11px] text-slate-400">Sin movimientos en este periodo.</p>
+                            ` : `
+                                <div class="space-y-1 text-[11px]">
+                                    ${grp.contribs.map(c => `
+                                        <div class="flex items-center justify-between text-emerald-300">
+                                            <span>+ ${formatDateDisplay(c.date)} · ${esc(c.purpose)}</span>
+                                            <strong class="ml-2 whitespace-nowrap">+${formatQ(c.amount)}</strong>
+                                        </div>
+                                    `).join('')}
+                                    ${grp.usages.map(u => `
+                                        <div class="flex items-center justify-between text-rose-300">
+                                            <span>− ${formatDateDisplay(u.date)} · ${esc(u.label)}</span>
+                                            <strong class="ml-2 whitespace-nowrap">−${formatQ(u.amount)}</strong>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            `}
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    function renderCashflowModule() {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const container = document.getElementById('module-content');
+        const period = getActivePeriod();
+        if (!period) return;
+
+        const totals = getPeriodCashflowTotals(data, period);
+        const {
+            ingresos,
+            salidas,
+            metasPeriodo,
+            capMetrics,
+            capitalPeriodo,
+            usagesPeriodo,
+            totalIngresos,
+            totalSalidas,
+            totalMetas,
+            flujoNeto,
+            disponibilidadEfectivo
+        } = totals;
 
         if (!Array.isArray(data.redemptions)) data.redemptions = [];
         const periodRedemption = data.redemptions.find(r => r.periodId === period.id) || null;
         const isPeriodRedeemed = Boolean(period.redeemed || periodRedemption);
+
+        const auditPanelHtml = cfAuditState.open ? buildCashflowAuditToolHtml(data, period) : '';
 
         const renderTableRows = (rows, type) => {
             if (rows.length === 0) {
@@ -4397,6 +5859,10 @@
                         </div>
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
+                        <button onclick="toggleCashflowAuditTool()"
+                            class="px-4 py-2 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 ${cfAuditState.open ? 'bg-indigo-600 text-white shadow-sm' : 'bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100'}">
+                            <i class="ph ph-funnel text-base"></i> ${cfAuditState.open ? 'Ocultar Revisión' : 'Revisión por Rango / Filtros'}
+                        </button>
                         <button onclick="openPeriodsHistoryModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition flex items-center gap-1.5">
                             <i class="ph ph-clock-counter-clockwise text-base"></i> Periodos Anteriores (${data.periods.length})
                         </button>
@@ -4405,6 +5871,36 @@
                         </button>
                     </div>
                 </div>
+
+                <!-- Tarjeta Superior de Flujo Neto Disponible Real -->
+                <div class="rounded-3xl p-5 sm:p-6 shadow-md border ${flujoNeto >= 0 ? 'bg-gradient-to-r from-emerald-600 to-teal-600 border-emerald-500 text-white' : 'bg-gradient-to-r from-rose-600 to-pink-600 border-rose-500 text-white'} flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div>
+                        <p class="text-xs font-semibold uppercase tracking-wider opacity-85">Flujo Neto Disponible Real (${formatDateDisplay(period.startDate)} al ${formatDateDisplay(period.endDate)})</p>
+                        <p class="text-3xl sm:text-4xl font-extrabold mt-1">${formatQ(flujoNeto)}</p>
+                        <p class="text-[11px] opacity-90 mt-1">
+                            Separado de capital (${formatQ(capMetrics.contributedInPeriod)} aportado / ${formatQ(capMetrics.usedInPeriod)} usado en periodo) · Efectivo total disponible: <b>${formatQ(disponibilidadEfectivo)}</b>
+                        </p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-4 sm:gap-5 bg-white/15 px-5 py-3 rounded-2xl backdrop-blur-sm text-xs">
+                        <div>
+                            <span class="opacity-80 block">Ingresos</span>
+                            <strong class="text-base">${formatQ(totalIngresos)}</strong>
+                        </div>
+                        <div class="text-lg opacity-60">−</div>
+                        <div>
+                            <span class="opacity-80 block">Salidas</span>
+                            <strong class="text-base">${formatQ(totalSalidas)}</strong>
+                        </div>
+                        <div class="text-lg opacity-60">−</div>
+                        <div>
+                            <span class="opacity-80 block">Metas</span>
+                            <strong class="text-base">${formatQ(totalMetas)}</strong>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Herramienta Desplegable de Revisión Detallada -->
+                ${auditPanelHtml}
 
                 <!-- Dos Cuadros Lado a Lado: Ingresos y Salidas -->
                 <div class="grid grid-cols-1 xl:grid-cols-2 gap-6">
@@ -4531,27 +6027,163 @@
                     </div>
                 </div>
 
-                <!-- Tarjeta de Flujo Neto -->
-                <div class="rounded-3xl p-6 shadow-md border ${flujoNeto >= 0 ? 'bg-gradient-to-r from-emerald-600 to-teal-600 border-emerald-500 text-white' : 'bg-gradient-to-r from-rose-600 to-pink-600 border-rose-500 text-white'} flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                    <div>
-                        <p class="text-xs font-semibold uppercase tracking-wider opacity-85">Flujo Neto Disponible Real (${formatDateDisplay(period.startDate)} al ${formatDateDisplay(period.endDate)})</p>
-                        <p class="text-3xl sm:text-4xl font-extrabold mt-1">${formatQ(flujoNeto)}</p>
+                <!-- Tarjeta de Control de Aportes de Capital / Inversión -->
+                <div class="bg-slate-900 text-slate-100 rounded-3xl border border-slate-700 shadow-sm overflow-hidden">
+                    <div class="px-5 py-4 bg-slate-950/80 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-9 h-9 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0 font-bold">
+                                <i class="ph ph-briefcase text-lg"></i>
+                            </div>
+                            <div>
+                                <h3 class="font-bold text-white text-sm">Control de Aportes de Capital / Inversión</h3>
+                                <p class="text-[11px] text-slate-300">Suma a la disponibilidad sin figurar como venta ni crédito, separado del reparto de ganancias y con arrastre entre periodos.</p>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" onclick="openInvestmentPartnersModal()"
+                                class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold border border-slate-700 transition flex items-center gap-1.5">
+                                <i class="ph ph-users"></i> Socios / Inversionistas (${data.investmentPartners.length})
+                            </button>
+                            <button type="button" onclick="openUseInvestmentFundModal()"
+                                class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition flex items-center gap-1.5 shadow-sm">
+                                <i class="ph ph-shopping-bag"></i> Utilizar fondo de inversión
+                            </button>
+                            <button type="button" onclick="openCapitalContributionModal()"
+                                class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold transition flex items-center gap-1.5 shadow-sm">
+                                <i class="ph ph-plus"></i> Registrar Aporte
+                            </button>
+                        </div>
                     </div>
-                    <div class="flex flex-wrap items-center gap-4 sm:gap-5 bg-white/15 px-5 py-3 rounded-2xl backdrop-blur-sm text-xs">
-                        <div>
-                            <span class="opacity-80 block">Ingresos</span>
-                            <strong class="text-base">${formatQ(totalIngresos)}</strong>
+
+                    <div class="p-5 space-y-5">
+                        <!-- Indicadores Clave del Fondo de Inversión -->
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                            <div class="p-3.5 rounded-2xl bg-slate-950/80 border border-amber-500/40">
+                                <span class="text-amber-300 font-semibold block">Inversión Acumulada</span>
+                                <strong class="text-lg font-extrabold text-white mt-0.5 block">${formatQ(capMetrics.totalContributedAll)}</strong>
+                                <span class="text-[10px] text-amber-200/80">En periodo: ${formatQ(capMetrics.contributedInPeriod)}</span>
+                            </div>
+                            <div class="p-3.5 rounded-2xl bg-slate-950/80 border border-rose-500/40">
+                                <span class="text-rose-300 font-semibold block">Fondo Utilizado</span>
+                                <strong class="text-lg font-extrabold text-white mt-0.5 block">${formatQ(capMetrics.totalUsedAll)}</strong>
+                                <span class="text-[10px] text-rose-200/80">En periodo: ${formatQ(capMetrics.usedInPeriod)}</span>
+                            </div>
+                            <div class="p-3.5 rounded-2xl bg-slate-950/80 border border-emerald-500/40">
+                                <span class="text-emerald-300 font-semibold block">Fondo de Inversión Disponible</span>
+                                <strong class="text-lg font-extrabold text-emerald-300 mt-0.5 block">${formatQ(capMetrics.availableCapitalAll)}</strong>
+                                <span class="text-[10px] text-emerald-200/80">Arrastra entre periodos hasta llegar a Q 0.00</span>
+                            </div>
+                            <div class="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-700">
+                                <span class="text-slate-300 font-semibold block">Efectivo Total Disponible</span>
+                                <strong class="text-lg font-extrabold text-white mt-0.5 block">${formatQ(disponibilidadEfectivo)}</strong>
+                                <span class="text-[10px] text-slate-400">Flujo neto + aportes − usos del periodo</span>
+                            </div>
                         </div>
-                        <div class="text-lg opacity-60">−</div>
-                        <div>
-                            <span class="opacity-80 block">Salidas</span>
-                            <strong class="text-base">${formatQ(totalSalidas)}</strong>
+
+                        <!-- Gráfica de Evolución de la Inversión y Uso en el Tiempo -->
+                        <div class="rounded-2xl border border-slate-800 bg-slate-950/75 p-4 space-y-2">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <h4 class="text-xs font-bold uppercase tracking-wider text-white">Evolución de la Inversión y Uso del Fondo</h4>
+                                    <p class="text-[11px] text-slate-300">Compara el crecimiento acumulado de la inversión en el tiempo frente a lo utilizado y al saldo disponible.</p>
+                                </div>
+                            </div>
+                            ${capMetrics.allContributions.length === 0 && capMetrics.allUsages.length === 0 ? `
+                                <div class="py-8 text-center text-xs text-slate-400">Registra un aporte o uso de inversión para visualizar la gráfica de evolución.</div>
+                            ` : `
+                                <div class="h-56 relative">
+                                    <canvas id="chart-capital-evolution"></canvas>
+                                </div>
+                            `}
                         </div>
-                        <div class="text-lg opacity-60">−</div>
-                        <div>
-                            <span class="opacity-80 block">Metas</span>
-                            <strong class="text-base">${formatQ(totalMetas)}</strong>
+
+                        <!-- Tabla de Aportes del Periodo -->
+                        <div class="space-y-2">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Aportes Registrados en el Periodo (${esc(period.name)})</h4>
+                            <div class="overflow-x-auto rounded-2xl border border-slate-800">
+                                <table class="w-full text-left">
+                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+                                        <tr>
+                                            <th class="px-4 py-2.5">Fecha</th>
+                                            <th class="px-4 py-2.5">Aportante / Rol</th>
+                                            <th class="px-4 py-2.5">Destino / Motivo</th>
+                                            <th class="px-4 py-2.5">Pago</th>
+                                            <th class="px-4 py-2.5 text-center">Participación</th>
+                                            <th class="px-4 py-2.5 text-right">Monto Aportado</th>
+                                            <th class="px-4 py-2.5 text-center">Acc.</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-slate-800/80">
+                                        ${capitalPeriodo.length === 0 ? `
+                                            <tr><td colspan="7" class="px-4 py-5 text-center text-xs text-slate-400">Sin aportes nuevos en este periodo. Fondo disponible actual: <b class="text-emerald-300">${formatQ(capMetrics.availableCapitalAll)}</b>.</td></tr>
+                                        ` : capitalPeriodo.map(c => `
+                                            <tr class="hover:bg-slate-800/40">
+                                                <td class="px-4 py-2.5 text-xs text-slate-300 whitespace-nowrap">${formatDateDisplay(c.date)}</td>
+                                                <td class="px-4 py-2.5 text-xs">
+                                                    <div class="font-bold text-white">${esc(c.contributorName)}</div>
+                                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-950 text-amber-300 border border-amber-800">${esc(c.contributorRole || 'Propietario')}</span>
+                                                </td>
+                                                <td class="px-4 py-2.5 text-xs text-slate-200">${esc(c.purpose)}</td>
+                                                <td class="px-4 py-2.5 text-xs text-slate-300">${esc(c.paymentMethod || '—')}</td>
+                                                <td class="px-4 py-2.5 text-xs text-center font-semibold text-slate-200">
+                                                    ${c.participationPct !== '' && c.participationPct !== null && c.participationPct !== undefined ? `${Number(c.participationPct)}%` : '—'}
+                                                </td>
+                                                <td class="px-4 py-2.5 text-xs font-extrabold text-right text-amber-300 whitespace-nowrap">+ ${formatQ(c.amount)}</td>
+                                                <td class="px-4 py-2.5 text-center whitespace-nowrap">
+                                                    <button onclick="openCapitalContributionModal('${c.id}')" class="p-1 rounded-lg text-slate-400 hover:text-amber-300 hover:bg-slate-800" title="Editar aporte">
+                                                        <i class="ph ph-pencil-simple"></i>
+                                                    </button>
+                                                    <button onclick="deleteCapitalContribution('${c.id}')" class="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800" title="Eliminar aporte">
+                                                        <i class="ph ph-trash"></i>
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
                         </div>
+
+                        <!-- Tabla de Utilización del Fondo de Inversión -->
+                        <div class="space-y-2">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Utilización del Fondo de Inversión en el Periodo (${esc(period.name)})</h4>
+                            <div class="overflow-x-auto rounded-2xl border border-slate-800">
+                                <table class="w-full text-left">
+                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+                                        <tr>
+                                            <th class="px-4 py-2.5">Fecha</th>
+                                            <th class="px-4 py-2.5">Etiqueta / Qué se Compró o Gastó</th>
+                                            <th class="px-4 py-2.5">Socio / Referencia</th>
+                                            <th class="px-4 py-2.5 text-right">Cantidad Utilizada</th>
+                                            <th class="px-4 py-2.5 text-center">Acc.</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-slate-800/80">
+                                        ${usagesPeriodo.length === 0 ? `
+                                            <tr><td colspan="5" class="px-4 py-5 text-center text-xs text-slate-400">No se ha utilizado fondo de inversión en este periodo.</td></tr>
+                                        ` : usagesPeriodo.map(u => `
+                                            <tr class="hover:bg-slate-800/40">
+                                                <td class="px-4 py-2.5 text-xs text-slate-300 whitespace-nowrap">${formatDateDisplay(u.date)}</td>
+                                                <td class="px-4 py-2.5 text-xs font-semibold text-white">${esc(u.label)}</td>
+                                                <td class="px-4 py-2.5 text-xs text-slate-300">${esc(u.partnerName || 'Fondo general')}</td>
+                                                <td class="px-4 py-2.5 text-xs font-extrabold text-right text-rose-300 whitespace-nowrap">− ${formatQ(u.amount)}</td>
+                                                <td class="px-4 py-2.5 text-center whitespace-nowrap">
+                                                    <button onclick="openUseInvestmentFundModal('${u.id}')" class="p-1 rounded-lg text-slate-400 hover:text-amber-300 hover:bg-slate-800" title="Editar uso">
+                                                        <i class="ph ph-pencil-simple"></i>
+                                                    </button>
+                                                    <button onclick="deleteCapitalUsage('${u.id}')" class="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800" title="Eliminar uso">
+                                                        <i class="ph ph-trash"></i>
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <!-- Historial por Socio / Inversionista según Periodo -->
+                        ${buildPartnerHistoryPanelHtml(data, capMetrics)}
                     </div>
                 </div>
 
@@ -4584,13 +6216,15 @@
                             </div>
                             <div>
                                 <h3 class="text-sm font-bold text-slate-800">Cerrar Periodo y Repartir Ganancias</h3>
-                                <p class="text-xs text-slate-500 mt-0.5">Redime el flujo neto libre de gastos de <b>${esc(period.name)}</b> y registra el cierre en el historial.</p>
+                                <p class="text-xs text-slate-500 mt-0.5">
+                                    Flujo Neto Disponible Real a redimir en <b>${esc(period.name)}</b>: <strong class="text-emerald-700">${formatQ(flujoNeto)}</strong> (sin mezclar capital aportado).
+                                </p>
                             </div>
                         </div>
                         <button onclick="openRedeemPeriodModal()"
                             class="px-6 py-3 rounded-2xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-md shadow-brand-200 transition flex items-center justify-center gap-2 shrink-0">
                             <i class="ph ph-seal-check text-lg"></i>
-                            <span>Redimir</span>
+                            <span>Redimir (${formatQ(flujoNeto)})</span>
                         </button>
                     </div>
                 `}
@@ -4640,6 +6274,7 @@
                                             <span class="text-emerald-700 font-semibold">Ing: ${formatQ(r.ingresos)}</span> ·
                                             <span class="text-rose-700 font-semibold">Sal: ${formatQ(r.salidas)}</span> ·
                                             <span class="text-teal-700 font-semibold">Metas: ${formatQ(r.metas)}</span>
+                                            ${(Number(r.capitalPeriodo) || 0) > 0 ? ` · <span class="text-amber-700 font-semibold">Cap: ${formatQ(r.capitalPeriodo)}</span>` : ''}
                                         </td>
                                         <td class="px-4 py-3 text-right text-sm font-extrabold text-emerald-700 whitespace-nowrap">${formatQ(r.montoRedimido)}</td>
                                         <td class="px-4 py-3 text-xs">
@@ -4661,6 +6296,460 @@
                 </div>
             </div>
         `;
+
+        setTimeout(() => renderCapitalEvolutionChart(capMetrics), 30);
+    }
+
+    function openInvestmentPartnersModal() {
+        requireAuthAction('edit', 'Administrar catálogo de socios e inversionistas', () => renderInvestmentPartnersModalInner());
+    }
+
+    function renderInvestmentPartnersModalInner() {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const partners = data.investmentPartners;
+
+        const html = `
+            <div class="space-y-4">
+                <form id="partner-add-form" class="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+                    <div class="sm:col-span-2">
+                        <label class="block text-[10px] font-bold uppercase text-slate-600 mb-1">Nombre del Socio / Inversionista *</label>
+                        <input type="text" id="partner-name-input" required placeholder="Ej. Carlos Pérez"
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-amber-500">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase text-slate-600 mb-1">Rol</label>
+                        <select id="partner-role-input"
+                            class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-amber-500">
+                            <option value="Propietario">Propietario</option>
+                            <option value="Inversionista">Inversionista</option>
+                            <option value="Socio">Socio</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition">
+                        + Guardar Socio
+                    </button>
+                </form>
+
+                <div class="divide-y divide-slate-100 border border-slate-200 rounded-2xl max-h-64 overflow-y-auto">
+                    ${partners.length === 0 ? `
+                        <p class="p-5 text-center text-xs text-slate-400">No hay socios o inversionistas guardados todavía.</p>
+                    ` : partners.map(p => `
+                        <div class="p-3 bg-white flex items-center justify-between gap-2">
+                            <div>
+                                <p class="text-xs font-bold text-slate-800">${esc(p.name)}</p>
+                                <span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800">${esc(p.role || 'Socio')}</span>
+                            </div>
+                            <button type="button" onclick="deleteInvestmentPartner('${esc(p.id)}')"
+                                class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="Eliminar socio">
+                                <i class="ph ph-trash"></i>
+                            </button>
+                        </div>
+                    `).join('')}
+                </div>
+
+                <div class="flex justify-end pt-2 border-t border-slate-100">
+                    <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200">Cerrar</button>
+                </div>
+            </div>
+        `;
+
+        openModal('Socios e Inversionistas', html, 'max-w-lg');
+
+        document.getElementById('partner-add-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('partner-name-input').value.trim();
+            const role = document.getElementById('partner-role-input').value;
+            if (!name) return;
+
+            const exists = data.investmentPartners.some(p => p.name.toLowerCase() === name.toLowerCase());
+            if (exists) {
+                showToast('Ese nombre ya está registrado en la lista de socios/inversionistas.', 'warning');
+                return;
+            }
+
+            const newPartner = { id: uid(), name, role, defaultParticipation: '' };
+            data.investmentPartners.push(newPartner);
+            cfCapitalState.selectedPartnerId = newPartner.id;
+            logActivity('Ingresos y Salidas', 'CREAR', `Guardó socio/inversionista "${name}" (${role})`);
+            await persistState();
+            showToast(`Socio "${name}" guardado.`, 'success');
+            renderInvestmentPartnersModalInner();
+            renderCashflowModule();
+        };
+    }
+
+    function deleteInvestmentPartner(partnerId) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const target = data.investmentPartners.find(p => p.id === partnerId);
+        if (!target) return;
+
+        showConfirm({
+            title: 'Eliminar Socio / Inversionista',
+            message: `¿Deseas quitar a <b>${esc(target.name)}</b> de la lista rápida? Sus aportes históricos se conservarán.`,
+            confirmText: 'Eliminar',
+            danger: true,
+            onConfirm: async () => {
+                data.investmentPartners = data.investmentPartners.filter(p => p.id !== partnerId);
+                if (cfCapitalState.selectedPartnerId === partnerId) cfCapitalState.selectedPartnerId = '';
+                logActivity('Ingresos y Salidas', 'ELIMINAR', `Eliminó socio/inversionista "${target.name}" de la lista`);
+                await persistState();
+                showToast('Socio eliminado de la lista.', 'info');
+                renderInvestmentPartnersModalInner();
+                renderCashflowModule();
+            }
+        });
+    }
+
+    function openCapitalContributionModal(contribId = null) {
+        requireAuthAction('edit', contribId ? 'Editar aporte de capital / inversión' : 'Registrar aporte de capital / inversión', () => {
+            renderCapitalContributionModalInner(contribId);
+        });
+    }
+
+    function renderCapitalContributionModalInner(contribId = null) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const existing = contribId ? data.capitalContributions.find(c => c.id === contribId) : null;
+        const period = getActivePeriod();
+        const defaultDate = (todayStr() >= period.startDate && todayStr() <= period.endDate) ? todayStr() : period.startDate;
+        const tiposPago = (data.catalogs && Array.isArray(data.catalogs.tiposPago)) ? data.catalogs.tiposPago : [];
+        const partners = data.investmentPartners || [];
+
+        const html = `
+            <form id="capital-contrib-form" class="space-y-4">
+                <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900">
+                    Este aporte suma a la <b>disponibilidad de efectivo</b> del negocio sin registrarse como venta ni crédito, y se mantiene separado del reparto de ganancias.
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha del Aporte *</label>
+                        <input type="date" id="cap-date" required value="${esc(existing ? existing.date : defaultDate)}"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-amber-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Monto Aportado (Q) *</label>
+                        <input type="number" step="0.01" min="0.01" id="cap-amount" required value="${existing ? existing.amount : ''}" placeholder="0.00"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-amber-500 outline-none">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Quién Aporta (Socio / Inversionista) *</label>
+                        <select id="cap-partner-select" onchange="onCapitalPartnerSelectChange()"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-amber-500 outline-none">
+                            <option value="">Seleccionar socio / inversionista...</option>
+                            ${partners.map(p => {
+                                const selected = existing
+                                    ? (existing.partnerId === p.id || (existing.contributorName || '').toLowerCase() === p.name.toLowerCase())
+                                    : false;
+                                return `<option value="${esc(p.id)}" data-name="${esc(p.name)}" data-role="${esc(p.role || 'Propietario')}" ${selected ? 'selected' : ''}>${esc(p.name)} (${esc(p.role || 'Socio')})</option>`;
+                            }).join('')}
+                            <option value="__custom__">+ Escribir otro nombre...</option>
+                        </select>
+                        <input type="text" id="cap-contributor-custom"
+                            value="${esc(existing && !partners.some(p => p.id === existing.partnerId || p.name.toLowerCase() === (existing.contributorName || '').toLowerCase()) ? existing.contributorName : '')}"
+                            placeholder="Nombre si no está en el listado"
+                            class="mt-2 w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs focus:border-amber-500 outline-none ${existing && !partners.some(p => p.id === existing.partnerId || p.name.toLowerCase() === (existing.contributorName || '').toLowerCase()) ? '' : 'hidden'}">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Tipo de Aportante</label>
+                        <select id="cap-role"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-amber-500 outline-none">
+                            <option value="Propietario" ${!existing || existing.contributorRole === 'Propietario' ? 'selected' : ''}>Propietario</option>
+                            <option value="Inversionista" ${existing && existing.contributorRole === 'Inversionista' ? 'selected' : ''}>Inversionista</option>
+                            <option value="Socio" ${existing && existing.contributorRole === 'Socio' ? 'selected' : ''}>Socio</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Destino / Motivo del Aporte *</label>
+                    <input type="text" id="cap-purpose" required value="${esc(existing ? existing.purpose : '')}" placeholder="Ej. Capital de trabajo, equipo, adecuación de local..."
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-amber-500 outline-none">
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Medio / Forma de Ingreso</label>
+                        <select id="cap-payment"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-amber-500 outline-none">
+                            ${tiposPago.map(t => `<option value="${esc(t.name)}" ${existing && existing.paymentMethod === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+                            <option value="Transferencia / Capital" ${!existing && tiposPago.length === 0 ? 'selected' : ''}>Transferencia / Capital</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Participación (%) (opcional)</label>
+                        <input type="number" step="0.01" min="0" max="100" id="cap-participation"
+                            value="${existing && existing.participationPct !== '' && existing.participationPct !== undefined ? existing.participationPct : ''}"
+                            placeholder="Ej. 50"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-amber-500 outline-none">
+                    </div>
+                </div>
+
+                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                    <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
+                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700">
+                        ${existing ? 'Guardar Cambios' : 'Registrar Aporte'}
+                    </button>
+                </div>
+            </form>
+        `;
+
+        openModal(existing ? 'Editar Aporte de Capital / Inversión' : 'Registrar Aporte de Capital / Inversión', html, 'max-w-lg');
+
+        document.getElementById('capital-contrib-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const amount = +(parseFloat(document.getElementById('cap-amount').value) || 0).toFixed(2);
+            const sel = document.getElementById('cap-partner-select');
+            const customInp = document.getElementById('cap-contributor-custom');
+            const selectedOpt = sel.options[sel.selectedIndex];
+
+            let partnerId = '';
+            let contributorName = '';
+            if (sel.value === '__custom__') {
+                contributorName = customInp.value.trim();
+            } else if (sel.value) {
+                partnerId = sel.value;
+                contributorName = (selectedOpt && selectedOpt.dataset.name) ? selectedOpt.dataset.name : '';
+            } else {
+                contributorName = customInp.value.trim();
+            }
+
+            const contributorRole = document.getElementById('cap-role').value;
+            const purpose = document.getElementById('cap-purpose').value.trim();
+            const date = document.getElementById('cap-date').value;
+            const paymentMethod = document.getElementById('cap-payment').value;
+            const rawPart = document.getElementById('cap-participation').value.trim();
+            const participationPct = rawPart === '' ? '' : Math.min(100, Math.max(0, parseFloat(rawPart) || 0));
+
+            if (!contributorName || !purpose || amount <= 0) {
+                showToast('Selecciona o escribe quién aporta, el motivo y un monto mayor a 0.', 'warning');
+                return;
+            }
+
+            let matchedPartner = data.investmentPartners.find(p => p.id === partnerId || p.name.toLowerCase() === contributorName.toLowerCase());
+            if (!matchedPartner) {
+                matchedPartner = { id: uid(), name: contributorName, role: contributorRole, defaultParticipation: participationPct };
+                data.investmentPartners.push(matchedPartner);
+            }
+            partnerId = matchedPartner.id;
+
+            const payload = {
+                id: existing ? existing.id : uid(),
+                periodId: existing ? existing.periodId : period.id,
+                partnerId,
+                sourceType: 'capital_aporte',
+                date,
+                contributorName: matchedPartner.name,
+                contributorRole,
+                amount,
+                purpose,
+                paymentMethod,
+                participationPct
+            };
+
+            if (existing) {
+                const idx = data.capitalContributions.findIndex(x => x.id === existing.id);
+                if (idx !== -1) data.capitalContributions[idx] = payload;
+                logActivity('Ingresos y Salidas', 'MODIFICAR', `Editó aporte de capital de "${payload.contributorName}" por ${formatQ(amount)}`);
+                showToast('Aporte de capital actualizado.', 'success');
+            } else {
+                data.capitalContributions.push(payload);
+                logActivity('Ingresos y Salidas', 'CREAR', `Registró aporte de capital de "${payload.contributorName}" por ${formatQ(amount)}`);
+                showToast('Aporte de capital registrado.', 'success');
+            }
+
+            await persistState();
+            closeModal();
+            renderCashflowModule();
+        };
+    }
+
+    function onCapitalPartnerSelectChange() {
+        const sel = document.getElementById('cap-partner-select');
+        const customInp = document.getElementById('cap-contributor-custom');
+        const roleSel = document.getElementById('cap-role');
+        if (!sel || !customInp) return;
+
+        if (sel.value === '__custom__') {
+            customInp.classList.remove('hidden');
+            customInp.focus();
+        } else {
+            customInp.classList.add('hidden');
+            const opt = sel.options[sel.selectedIndex];
+            if (opt && opt.dataset.role && roleSel) {
+                roleSel.value = opt.dataset.role;
+            }
+        }
+    }
+
+    function deleteCapitalContribution(contribId) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const item = data.capitalContributions.find(c => c.id === contribId);
+        if (!item) return;
+
+        requireAuthAction('delete', `Eliminar aporte de capital de "${item.contributorName}" (${formatQ(item.amount)})`, () => {
+            showConfirm({
+                title: 'Eliminar Aporte de Capital',
+                message: `¿Deseas eliminar el aporte de <b>${esc(item.contributorName)}</b> por <b>${formatQ(item.amount)}</b>?`,
+                confirmText: 'Eliminar',
+                danger: true,
+                onConfirm: async () => {
+                    data.capitalContributions = data.capitalContributions.filter(c => c.id !== contribId);
+                    logActivity('Ingresos y Salidas', 'ELIMINAR', `Eliminó aporte de capital de "${item.contributorName}" por ${formatQ(item.amount)}`);
+                    await persistState();
+                    showToast('Aporte de capital eliminado.', 'info');
+                    renderCashflowModule();
+                }
+            });
+        });
+    }
+
+    function openUseInvestmentFundModal(usageId = null) {
+        requireAuthAction('edit', usageId ? 'Editar uso de fondo de inversión' : 'Utilizar fondo de inversión', () => {
+            renderUseInvestmentFundModalInner(usageId);
+        });
+    }
+
+    function renderUseInvestmentFundModalInner(usageId = null) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const period = getActivePeriod();
+        const defaultDate = (todayStr() >= period.startDate && todayStr() <= period.endDate) ? todayStr() : period.startDate;
+        const existing = usageId ? data.capitalUsages.find(u => u.id === usageId) : null;
+
+        const capMetrics = getCapitalSummaryMetrics(period.startDate, period.endDate);
+        const existingAmount = existing ? (Number(existing.amount) || 0) : 0;
+        const maxUsable = +(capMetrics.availableCapitalAll + existingAmount).toFixed(2);
+        const partners = data.investmentPartners || [];
+
+        const html = `
+            <form id="use-investment-form" class="space-y-4">
+                <div class="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-center justify-between gap-2 text-xs">
+                    <div>
+                        <span class="font-bold text-rose-900 block">Fondo de Inversión Disponible</span>
+                        <span class="text-rose-700">Se descontará del saldo disponible hasta llegar a Q 0.00 (o hasta un nuevo aporte).</span>
+                    </div>
+                    <strong class="text-base font-extrabold text-rose-900">${formatQ(maxUsable)}</strong>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha de Uso *</label>
+                        <input type="date" id="use-inv-date" required value="${esc(existing ? existing.date : defaultDate)}"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-rose-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Cantidad a Utilizar (Q) *</label>
+                        <input type="number" step="0.01" min="0.01" max="${maxUsable > 0 ? maxUsable : ''}" id="use-inv-amount" required
+                            value="${existing ? existing.amount : ''}" placeholder="0.00"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-rose-500 outline-none">
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Etiqueta / Qué se Compró o Gastó *</label>
+                    <input type="text" id="use-inv-label" required value="${esc(existing ? existing.label : '')}"
+                        placeholder="Ej. Compra de freidora / Insumos iniciales / Rotulación"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-rose-500 outline-none">
+                </div>
+
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Asociar a Socio / Inversionista (opcional)</label>
+                    <select id="use-inv-partner"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-rose-500 outline-none">
+                        <option value="">Fondo general (sin asignar a un socio en particular)</option>
+                        ${partners.map(p => {
+                            const sel = existing && (existing.partnerId === p.id || (existing.partnerName || '').toLowerCase() === p.name.toLowerCase());
+                            return `<option value="${esc(p.id)}" data-name="${esc(p.name)}" ${sel ? 'selected' : ''}>${esc(p.name)}</option>`;
+                        }).join('')}
+                    </select>
+                </div>
+
+                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                    <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
+                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-rose-600 hover:bg-rose-700">
+                        ${existing ? 'Guardar Cambios' : 'Aplicar Uso del Fondo'}
+                    </button>
+                </div>
+            </form>
+        `;
+
+        openModal(existing ? 'Editar Uso de Fondo de Inversión' : 'Utilizar Fondo de Inversión', html, 'max-w-lg');
+
+        document.getElementById('use-investment-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const amount = +(parseFloat(document.getElementById('use-inv-amount').value) || 0).toFixed(2);
+            const label = document.getElementById('use-inv-label').value.trim();
+            const date = document.getElementById('use-inv-date').value;
+            const pSel = document.getElementById('use-inv-partner');
+            const pOpt = pSel.options[pSel.selectedIndex];
+            const partnerId = pSel.value || '';
+            const partnerName = partnerId && pOpt ? (pOpt.dataset.name || '') : '';
+
+            if (!label || amount <= 0) {
+                showToast('Indica qué se compró o gastó y una cantidad mayor a 0.', 'warning');
+                return;
+            }
+
+            if (amount > maxUsable + 0.0001) {
+                showToast(`El monto (${formatQ(amount)}) supera el fondo de inversión disponible (${formatQ(maxUsable)}).`, 'warning');
+                return;
+            }
+
+            const payload = {
+                id: existing ? existing.id : uid(),
+                periodId: existing ? existing.periodId : period.id,
+                partnerId,
+                partnerName,
+                date,
+                label,
+                amount
+            };
+
+            if (existing) {
+                const idx = data.capitalUsages.findIndex(x => x.id === existing.id);
+                if (idx !== -1) data.capitalUsages[idx] = payload;
+                logActivity('Ingresos y Salidas', 'MODIFICAR', `Editó uso de fondo de inversión "${label}" por ${formatQ(amount)}`);
+                showToast('Uso de fondo de inversión actualizado.', 'success');
+            } else {
+                data.capitalUsages.push(payload);
+                logActivity('Ingresos y Salidas', 'CREAR', `Utilizó fondo de inversión en "${label}" por ${formatQ(amount)}`);
+                showToast('Fondo de inversión descontado y registrado.', 'success');
+            }
+
+            await persistState();
+            closeModal();
+            renderCashflowModule();
+        };
+    }
+
+    function deleteCapitalUsage(usageId) {
+        const data = getData();
+        ensureCapitalStructures(data);
+        const item = data.capitalUsages.find(u => u.id === usageId);
+        if (!item) return;
+
+        requireAuthAction('delete', `Eliminar uso de fondo de inversión "${item.label}" (${formatQ(item.amount)})`, () => {
+            showConfirm({
+                title: 'Eliminar Uso de Fondo de Inversión',
+                message: `¿Deseas eliminar el registro <b>"${esc(item.label)}"</b> por <b>${formatQ(item.amount)}</b>? El saldo volverá a estar disponible en el fondo de inversión.`,
+                confirmText: 'Eliminar',
+                danger: true,
+                onConfirm: async () => {
+                    data.capitalUsages = data.capitalUsages.filter(u => u.id !== usageId);
+                    logActivity('Ingresos y Salidas', 'ELIMINAR', `Eliminó uso de fondo de inversión "${item.label}" por ${formatQ(item.amount)}`);
+                    await persistState();
+                    showToast('Uso eliminado; fondo de inversión restaurado.', 'info');
+                    renderCashflowModule();
+                }
+            });
+        });
     }
 
     function openRedeemPeriodModal() {
@@ -4668,15 +6757,14 @@
         const period = getActivePeriod();
         if (!period) return;
 
-        const ingresos = data.cashflowEntries.filter(e => e.type === 'ingreso' && e.date >= period.startDate && e.date <= period.endDate);
-        const manualSalidas = data.cashflowEntries.filter(e => e.type === 'salida' && e.date >= period.startDate && e.date <= period.endDate);
-        const autoSalidas = getAutoInstallmentExitsForRange(period.startDate, period.endDate);
-        const metasPeriodo = getAutoGoalContributionsForRange(period.startDate, period.endDate);
-
-        const totalIngresos = ingresos.reduce((s, e) => s + (Number(e.monto) || 0), 0);
-        const totalSalidas = [...manualSalidas, ...autoSalidas].reduce((s, e) => s + (Number(e.monto) || 0), 0);
-        const totalMetas = metasPeriodo.reduce((s, e) => s + (Number(e.monto) || 0), 0);
-        const flujoNeto = +(totalIngresos - totalSalidas - totalMetas).toFixed(2);
+        const {
+            capMetrics,
+            totalIngresos,
+            totalSalidas,
+            totalMetas,
+            flujoNeto
+        } = getPeriodCashflowTotals(data, period);
+        const totalCapitalPeriodo = capMetrics.contributedInPeriod;
 
         const html = `
             <form id="redeem-period-form" class="space-y-4">
@@ -4701,16 +6789,23 @@
                     </div>
                 </div>
 
+                ${totalCapitalPeriodo > 0 || capMetrics.availableCapitalAll > 0 ? `
+                    <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between">
+                        <span>Capital aportado en periodo / Fondo disponible (separado del reparto):</span>
+                        <strong>${formatQ(totalCapitalPeriodo)} / ${formatQ(capMetrics.availableCapitalAll)}</strong>
+                    </div>
+                ` : ''}
+
                 <div class="p-4 rounded-2xl ${flujoNeto >= 0 ? 'bg-emerald-50 border-emerald-200' : 'bg-rose-50 border-rose-200'} border flex items-center justify-between">
                     <div>
-                        <span class="text-xs font-bold text-slate-600 block">Flujo Neto Libre de Gastos</span>
-                        <span class="text-[11px] text-slate-500">Dinero disponible para reparto de ganancias</span>
+                        <span class="text-xs font-bold text-slate-600 block">Flujo Neto Disponible Real</span>
+                        <span class="text-[11px] text-slate-500">Monto base cargado para reparto de ganancias</span>
                     </div>
                     <span class="text-2xl font-extrabold ${flujoNeto >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${formatQ(flujoNeto)}</span>
                 </div>
 
                 <div>
-                    <label class="block text-xs font-semibold text-slate-600 mb-1">Monto a Redimir (Q) *</label>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Monto a Redimir (Q) — Flujo Neto Disponible Real *</label>
                     <input type="number" step="0.01" id="redeem-amount" required value="${flujoNeto}"
                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:border-brand-500 outline-none">
                 </div>
@@ -4764,6 +6859,7 @@
                 ingresos: +totalIngresos.toFixed(2),
                 salidas: +totalSalidas.toFixed(2),
                 metas: +totalMetas.toFixed(2),
+                capitalPeriodo: +totalCapitalPeriodo.toFixed(2),
                 montoRedimido: +montoRedimido.toFixed(2),
                 notas,
                 mensaje
@@ -4955,7 +7051,6 @@
         const period = getActivePeriod();
         const defaultDate = (todayStr() >= period.startDate && todayStr() <= period.endDate) ? todayStr() : period.startDate;
 
-        // Filtrar descripciones sugeridas según tipo (ingreso o salida), mostrando todas si se desea
         const descList = cats.descripciones || [];
 
         const html = `
@@ -5114,7 +7209,7 @@
         });
     }
 
-    // =========================================================================
+// =========================================================================
     // 12B. MÓDULO: PAGO DE PLANILLA (EMPLEADOS, CÁLCULO POR HORA Y SINCRONIZACIÓN)
     // =========================================================================
     function calculateHoursBetween(startTime, endTime) {
@@ -5148,6 +7243,28 @@
         const mins = Math.round((h - wholeH) * 60);
         if (mins === 0) return `${wholeH} hr(s)`;
         return `${wholeH}h ${mins}m (${h.toFixed(2)} hrs)`;
+    }
+
+    function getPayrollPreviewBoxStyle() {
+        const isDark = document.documentElement.classList.contains('dark');
+        return isDark
+            ? 'background-color: #162238; border: 1px solid rgba(129, 140, 248, 0.35); color: #f1f5f9;'
+            : 'background-color: #eef2ff; border: 1px solid #c7d2fe; color: #1e293b;';
+    }
+
+    function getPayrollPreviewLabelStyle() {
+        const isDark = document.documentElement.classList.contains('dark');
+        return isDark ? 'color: #a5b4fc;' : 'color: #4338ca;';
+    }
+
+    function getPayrollPreviewValueStyle() {
+        const isDark = document.documentElement.classList.contains('dark');
+        return isDark ? 'color: #f8fafc;' : 'color: #0f172a;';
+    }
+
+    function getPayrollPreviewRateStyle() {
+        const isDark = document.documentElement.classList.contains('dark');
+        return isDark ? 'color: #c7d2fe;' : 'color: #4338ca;';
     }
 
     function renderPayrollModule() {
@@ -5194,6 +7311,11 @@
                 sumAll: +sumAll.toFixed(2)
             };
         });
+
+        const previewBoxStyle = getPayrollPreviewBoxStyle();
+        const previewLabelStyle = getPayrollPreviewLabelStyle();
+        const previewValueStyle = getPayrollPreviewValueStyle();
+        const previewRateStyle = getPayrollPreviewRateStyle();
 
         container.innerHTML = `
             <div class="space-y-6">
@@ -5302,16 +7424,16 @@
                         </div>
 
                         <!-- Tarjeta de Cálculo Automático por Hora + Botón Guardar -->
-                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-brand-50/70 border border-brand-100 rounded-2xl p-4">
+                        <div id="pay-preview-box" style="${previewBoxStyle}" class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl p-4">
                             <div class="flex flex-wrap items-center gap-6">
                                 <div>
-                                    <span class="text-[11px] font-semibold text-brand-700 block">Tiempo Trabajado</span>
-                                    <strong id="pay-preview-hours" class="text-base font-extrabold text-slate-800">${formatHoursLabel(draftHours)}</strong>
+                                    <span id="pay-preview-hours-label" style="${previewLabelStyle}" class="text-[11px] font-semibold block">Tiempo Trabajado</span>
+                                    <strong id="pay-preview-hours" style="${previewValueStyle}" class="text-base font-extrabold">${formatHoursLabel(draftHours)}</strong>
                                 </div>
-                                <div class="h-8 w-px bg-brand-200 hidden sm:block"></div>
+                                <div class="h-8 w-px opacity-30 hidden sm:block" style="background-color: currentColor;"></div>
                                 <div>
-                                    <span class="text-[11px] font-semibold text-brand-700 block">Pago Calculado por Hora</span>
-                                    <strong id="pay-preview-rate" class="text-xl font-extrabold text-brand-700">${formatQ(draftHourlyRate)} <span class="text-xs font-semibold">/ hora</span></strong>
+                                    <span id="pay-preview-rate-label" style="${previewLabelStyle}" class="text-[11px] font-semibold block">Pago Calculado por Hora</span>
+                                    <strong id="pay-preview-rate" style="${previewRateStyle}" class="text-xl font-extrabold">${formatQ(draftHourlyRate)} <span class="text-xs font-semibold opacity-80">/ hora</span></strong>
                                 </div>
                             </div>
 
@@ -5437,10 +7559,23 @@
         const amount = parseFloat(montoEl.value) || 0;
         const rate = (hours > 0 && amount > 0) ? +(amount / hours).toFixed(2) : 0;
 
+        const boxEl = document.getElementById('pay-preview-box');
+        const hoursLabelEl = document.getElementById('pay-preview-hours-label');
+        const rateLabelEl = document.getElementById('pay-preview-rate-label');
         const hoursLabel = document.getElementById('pay-preview-hours');
         const rateLabel = document.getElementById('pay-preview-rate');
-        if (hoursLabel) hoursLabel.textContent = formatHoursLabel(hours);
-        if (rateLabel) rateLabel.innerHTML = `${formatQ(rate)} <span class="text-xs font-semibold">/ hora</span>`;
+
+        if (boxEl) boxEl.style.cssText = getPayrollPreviewBoxStyle();
+        if (hoursLabelEl) hoursLabelEl.style.cssText = getPayrollPreviewLabelStyle();
+        if (rateLabelEl) rateLabelEl.style.cssText = getPayrollPreviewLabelStyle();
+        if (hoursLabel) {
+            hoursLabel.style.cssText = getPayrollPreviewValueStyle();
+            hoursLabel.textContent = formatHoursLabel(hours);
+        }
+        if (rateLabel) {
+            rateLabel.style.cssText = getPayrollPreviewRateStyle();
+            rateLabel.innerHTML = `${formatQ(rate)} <span class="text-xs font-semibold opacity-80">/ hora</span>`;
+        }
     }
 
     async function submitPayrollPayment(e) {
