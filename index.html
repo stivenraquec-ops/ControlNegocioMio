@@ -7245,6 +7245,13 @@
         return `${wholeH}h ${mins}m (${h.toFixed(2)} hrs)`;
     }
 
+    function prepareTimePickerField(el) {
+        if (!el) return;
+        try {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        } catch (_) {}
+    }
+
     function getPayrollPreviewBoxStyle() {
         const isDark = document.documentElement.classList.contains('dark');
         return isDark
@@ -7372,9 +7379,9 @@
                     ` : ''}
 
                     <form id="payroll-create-form" onsubmit="submitPayrollPayment(event)" class="space-y-4">
-                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5 items-end bg-slate-50 p-4 rounded-2xl border border-slate-100">
                             <!-- Selector de Empleado -->
-                            <div class="lg:col-span-3">
+                            <div class="lg:col-span-3 min-w-0">
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Empleado *</label>
                                 <select id="pay-emp" required onchange="ui.payrollDraft.empleado=this.value"
                                     class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
@@ -7384,7 +7391,7 @@
                             </div>
 
                             <!-- Monto Pagado -->
-                            <div class="lg:col-span-2">
+                            <div class="lg:col-span-2 min-w-0">
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Monto Pagado (Q) *</label>
                                 <input type="number" step="0.01" min="0.01" id="pay-monto" required value="${esc(draft.monto)}"
                                     oninput="updatePayrollHourlyPreview()" placeholder="0.00"
@@ -7392,29 +7399,31 @@
                             </div>
 
                             <!-- Fecha -->
-                            <div class="lg:col-span-2">
+                            <div class="lg:col-span-2 min-w-0">
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Fecha *</label>
                                 <input type="date" id="pay-date" required value="${esc(draft.date)}"
                                     onchange="ui.payrollDraft.date=this.value"
                                     class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
                             </div>
 
-                            <!-- Rango de Horas: Inicio y Fin -->
-                            <div class="lg:col-span-3">
+                            <!-- Rango de Horas: Inicio y Fin (con espacio amplio para selector nativo) -->
+                            <div class="sm:col-span-2 lg:col-span-3 min-w-0">
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Rango de Horas (Inicio a Fin) *</label>
-                                <div class="flex items-center gap-1.5">
-                                    <input type="time" id="pay-start" required value="${esc(draft.horaInicio)}"
+                                <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+                                    <input type="time" step="60" id="pay-start" required value="${esc(draft.horaInicio)}"
+                                        onfocus="prepareTimePickerField(this)" onclick="prepareTimePickerField(this)"
                                         oninput="updatePayrollHourlyPreview()"
-                                        class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white focus:border-brand-500 outline-none">
-                                    <span class="text-xs text-slate-400 font-bold">a</span>
-                                    <input type="time" id="pay-end" required value="${esc(draft.horaFin)}"
+                                        class="w-full min-w-0 px-2.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white focus:border-brand-500 outline-none">
+                                    <span class="text-xs text-slate-400 font-bold px-0.5">a</span>
+                                    <input type="time" step="60" id="pay-end" required value="${esc(draft.horaFin)}"
+                                        onfocus="prepareTimePickerField(this)" onclick="prepareTimePickerField(this)"
                                         oninput="updatePayrollHourlyPreview()"
-                                        class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white focus:border-brand-500 outline-none">
+                                        class="w-full min-w-0 px-2.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white focus:border-brand-500 outline-none">
                                 </div>
                             </div>
 
                             <!-- Tipo de Pago -->
-                            <div class="lg:col-span-2">
+                            <div class="lg:col-span-2 min-w-0">
                                 <label class="block text-[11px] font-bold uppercase text-slate-500 mb-1">Tipo de Pago</label>
                                 <select id="pay-tipo" onchange="ui.payrollDraft.tipoPago=this.value"
                                     class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
@@ -7665,12 +7674,14 @@
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
                             <label class="block text-xs font-semibold text-slate-600 mb-1">Hora Inicio *</label>
-                            <input type="time" id="ed-pay-start" required value="${esc(payment.horaInicio)}"
+                            <input type="time" step="60" id="ed-pay-start" required value="${esc(payment.horaInicio)}"
+                                onfocus="prepareTimePickerField(this)" onclick="prepareTimePickerField(this)"
                                 class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm outline-none">
                         </div>
                         <div>
                             <label class="block text-xs font-semibold text-slate-600 mb-1">Hora Fin *</label>
-                            <input type="time" id="ed-pay-end" required value="${esc(payment.horaFin)}"
+                            <input type="time" step="60" id="ed-pay-end" required value="${esc(payment.horaFin)}"
+                                onfocus="prepareTimePickerField(this)" onclick="prepareTimePickerField(this)"
                                 class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm outline-none">
                         </div>
                         <div>
