@@ -1116,7 +1116,6 @@
             Chart.defaults.borderColor = ui.darkMode ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.25)';
         }
     }
-
     function toggleTheme() {
         ui.darkMode = !ui.darkMode;
         try {
@@ -2801,21 +2800,40 @@
 // =========================================================================
     // 10. MÓDULO 2: INGRESO DE FACTURAS (FORMULARIO, VISTA PREVIA E HISTORIAL)
     // =========================================================================
+    let invoiceCardsModalDraft = null;
+
     function getConfiguredInvoiceCards(data) {
         if (!data) data = getData();
         if (!Array.isArray(data.invoiceCardsConfig)) data.invoiceCardsConfig = [];
+        if (!Array.isArray(data.removedInvoiceCardNames)) data.removedInvoiceCardNames = [];
         if (!data.catalogs) data.catalogs = {};
         if (!Array.isArray(data.catalogs.tarjetas)) data.catalogs.tarjetas = [];
 
-        // Sincronizar tarjetas existentes en el catálogo si aún no tienen configuración de corte/pago
+        const removedSet = new Set(
+            data.removedInvoiceCardNames
+                .map(n => String(n || '').trim().toLowerCase())
+                .filter(Boolean)
+        );
+
+        // Filtrar cualquier tarjeta que el usuario haya eliminado explícitamente
+        data.invoiceCardsConfig = data.invoiceCardsConfig.filter(c => {
+            const key = String(c && c.name ? c.name : '').trim().toLowerCase();
+            return key && !removedSet.has(key);
+        });
+
+        // Sincronizar tarjetas existentes en el catálogo solo si no fueron eliminadas explícitamente
         data.catalogs.tarjetas.forEach(t => {
             const name = typeof t === 'string' ? t : (t && t.name ? t.name : '');
-            if (!name) return;
-            const exists = data.invoiceCardsConfig.some(c => c.name.toLowerCase() === name.toLowerCase());
+            const cleanName = String(name || '').trim();
+            if (!cleanName) return;
+            const key = cleanName.toLowerCase();
+            if (removedSet.has(key)) return;
+
+            const exists = data.invoiceCardsConfig.some(c => String(c.name || '').trim().toLowerCase() === key);
             if (!exists) {
                 data.invoiceCardsConfig.push({
                     id: uid(),
-                    name,
+                    name: cleanName,
                     cutoffDay: 15,
                     paymentDay: 5
                 });
@@ -2826,7 +2844,6 @@
     }
 
     function clampDayToMonth(year, monthIndex0, day) {
-        // monthIndex0: 0 = Enero ... 11 = Diciembre
         const lastDayOfMonth = new Date(year, monthIndex0 + 1, 0).getDate();
         const safeDay = Math.max(1, Math.min(Number(day) || 1, lastDayOfMonth));
         return new Date(year, monthIndex0, safeDay);
@@ -2846,13 +2863,6 @@
         return new Date(parts[0], parts[1] - 1, parts[2]);
     }
 
-    /**
-     * Calcula fecha de pago y rango del ciclo de corte según fecha de registro,
-     * día de corte (1-31) y día de pago (1-31).
-     * Ejemplo: corte 9, pago 1.
-     * - Registro 5 dic (<= 9 dic): ciclo del 10 nov al 9 dic -> paga 1 ene.
-     * - Registro 10 dic (> 9 dic): ciclo del 10 dic al 9 ene -> paga 1 feb.
-     */
     function calculateCardBillingInfo(fechaRegistroStr, cutoffDayInput, paymentDayInput) {
         const regDate = parseIsoLocalDate(fechaRegistroStr);
         const cutoffDay = Math.max(1, Math.min(31, parseInt(cutoffDayInput, 10) || 1));
@@ -2864,7 +2874,6 @@
 
         const y = regDate.getFullYear();
         const m = regDate.getMonth();
-
         const cutoffThisMonth = clampDayToMonth(y, m, cutoffDay);
 
         let cycleStartDate;
@@ -2873,22 +2882,18 @@
         let closingMonthIndex0;
 
         if (regDate.getTime() <= cutoffThisMonth.getTime()) {
-            // Pertenece al corte de este mes (ej. 5 dic <= 9 dic -> cierra 9 dic, inicia 10 nov)
             cycleEndDate = cutoffThisMonth;
             const prevMonthCutoff = clampDayToMonth(y, m - 1, cutoffDay);
             cycleStartDate = new Date(prevMonthCutoff.getFullYear(), prevMonthCutoff.getMonth(), prevMonthCutoff.getDate() + 1);
             closingMonthYear = cycleEndDate.getFullYear();
             closingMonthIndex0 = cycleEndDate.getMonth();
         } else {
-            // Pasó el corte de este mes (ej. 10 dic > 9 dic -> inicia 10 dic, cierra 9 ene)
             cycleStartDate = new Date(cutoffThisMonth.getFullYear(), cutoffThisMonth.getMonth(), cutoffThisMonth.getDate() + 1);
             cycleEndDate = clampDayToMonth(y, m + 1, cutoffDay);
             closingMonthYear = cycleEndDate.getFullYear();
             closingMonthIndex0 = cycleEndDate.getMonth();
         }
 
-        // El pago corresponde al mes siguiente al mes de cierre del ciclo
-        // (ej. cierra en diciembre -> paga 1 de enero; cierra en enero -> paga 1 de febrero)
         const paymentMonthIndex0 = closingMonthIndex0 + 1;
         const paymentDate = clampDayToMonth(closingMonthYear, paymentMonthIndex0, paymentDay);
 
@@ -2899,6 +2904,129 @@
             cutoffDay,
             paymentDay
         };
+    }
+
+    function getInvoiceCardSummaries(data, configuredCards) {
+        const invoices = Array.isArray(data.invoices) ? data.invoices : [];
+        const cashflow = Array.isArray(data.cashflowEntries) ? data.cashflowEntries : [];
+
+        return configuredCards.map(card => {
+            const cardKey = String(card.name || '').trim().toLowerCase();
+
+            // Facturas asociadas a esta tarjeta
+            const cardInvoices = invoices.filter(inv => {
+                const isCardType = String(inv.tipoPago || '').toLowerCase().includes('tarjeta');
+                const invCardKey = String(inv.tarjetaNombre || '').trim().toLowerCase();
+                return isCardType && invCardKey === cardKey;
+            });
+
+            // Filtrar las que aún están pendientes en salidas (si no tienen registro en cashflow, se consideran pendientes)
+            const pendingInvoices = cardInvoices.filter(inv => {
+                const linkedCf = cashflow.find(cf => cf.invoiceId === inv.id);
+                if (!linkedCf) return true;
+                return String(linkedCf.estado || '').toLowerCase() !== 'pagado';
+            });
+
+            const accumulatedAmount = +pendingInvoices
+                .reduce((sum, inv) => sum + (Number(inv.total) || 0), 0)
+                .toFixed(2);
+
+            // Fechas de pago asociadas a facturas pendientes (o de todas las facturas si no hay pendientes)
+            const sourceForDates = pendingInvoices.length > 0 ? pendingInvoices : cardInvoices;
+            const paymentDates = sourceForDates
+                .map(inv => {
+                    if (inv.fechaPago) return inv.fechaPago;
+                    const calc = calculateCardBillingInfo(inv.fechaRegistro, card.cutoffDay, card.paymentDay);
+                    return calc.fechaPago || '';
+                })
+                .filter(Boolean)
+                .sort((a, b) => a.localeCompare(b));
+
+            // Si hay facturas pendientes, tomar la fecha de pago más próxima; si no, calcular para la fecha de hoy
+            let nextPaymentDate = paymentDates.length > 0 ? paymentDates[0] : '';
+            if (!nextPaymentDate) {
+                const todayInfo = calculateCardBillingInfo(todayStr(), card.cutoffDay, card.paymentDay);
+                nextPaymentDate = todayInfo.fechaPago;
+            }
+
+            return {
+                id: card.id,
+                name: card.name,
+                cutoffDay: card.cutoffDay,
+                paymentDay: card.paymentDay,
+                accumulatedAmount,
+                pendingCount: pendingInvoices.length,
+                nextPaymentDate
+            };
+        });
+    }
+
+    function buildConfiguredCardsBannerHtml(cardSummaries) {
+        if (!Array.isArray(cardSummaries) || cardSummaries.length === 0) {
+            return '';
+        }
+
+        const count = cardSummaries.length;
+        const gridColsClass = count === 1
+            ? 'grid-cols-1'
+            : count === 2
+                ? 'grid-cols-1 md:grid-cols-2'
+                : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3';
+
+        return `
+            <div class="bg-slate-900 text-slate-100 rounded-3xl border border-slate-700/90 p-5 shadow-sm space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2.5">
+                        <div class="w-9 h-9 rounded-xl bg-purple-600/25 border border-purple-400/30 text-purple-300 flex items-center justify-center">
+                            <i class="ph ph-credit-card text-lg"></i>
+                        </div>
+                        <div>
+                            <h3 class="text-sm font-bold text-white">Resumen de Tarjetas Configuradas (${count})</h3>
+                            <p class="text-[11px] text-slate-300">Monto acumulado pendiente por pagar y fecha estimada de pago por tarjeta.</p>
+                        </div>
+                    </div>
+                    <button type="button" onclick="openInvoiceCardsConfigModal()"
+                        class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-purple-200 border border-slate-700 text-xs font-semibold transition flex items-center gap-1.5">
+                        <i class="ph ph-sliders text-sm"></i> Administrar tarjetas
+                    </button>
+                </div>
+
+                <div class="grid ${gridColsClass} gap-3.5">
+                    ${cardSummaries.map(cs => `
+                        <div class="rounded-2xl bg-slate-950/90 border border-slate-800 hover:border-purple-500/50 p-4 flex flex-col justify-between gap-3 transition">
+                            <div class="flex items-start justify-between gap-2">
+                                <div class="min-w-0">
+                                    <span class="text-[10px] font-bold uppercase tracking-wider text-purple-300 block">Tarjeta</span>
+                                    <h4 class="text-base font-extrabold text-white truncate">${esc(cs.name)}</h4>
+                                </div>
+                                <span class="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-800 text-slate-200 border border-slate-700 whitespace-nowrap">
+                                    Corte día ${cs.cutoffDay} · Pago día ${cs.paymentDay}
+                                </span>
+                            </div>
+
+                            <div class="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/90">
+                                <div>
+                                    <span class="text-[10px] uppercase font-semibold text-slate-400 block">Monto Acumulado</span>
+                                    <strong class="text-lg font-extrabold ${cs.accumulatedAmount > 0 ? 'text-rose-400' : 'text-emerald-400'}">
+                                        ${formatQ(cs.accumulatedAmount)}
+                                    </strong>
+                                    <span class="text-[10px] text-slate-400 block">
+                                        ${cs.pendingCount > 0 ? `${cs.pendingCount} factura(s) pendiente(s)` : 'Sin saldo pendiente'}
+                                    </span>
+                                </div>
+                                <div class="text-right">
+                                    <span class="text-[10px] uppercase font-semibold text-slate-400 block">Fecha de Pago</span>
+                                    <strong class="text-sm font-extrabold text-amber-300 block mt-0.5">
+                                        ${cs.nextPaymentDate ? formatDateDisplay(cs.nextPaymentDate) : '—'}
+                                    </strong>
+                                    <span class="text-[10px] text-slate-400 block">Programada</span>
+                                </div>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+        `;
     }
 
     function applySelectedCardToInvoiceDraft(cardName, fechaRegistroStr) {
@@ -2928,9 +3056,20 @@
         return info;
     }
 
-    function openInvoiceCardsConfigModal() {
+    function openInvoiceCardsConfigModal(forceFreshDraft = true) {
         const data = getData();
-        const cards = getConfiguredInvoiceCards(data);
+        const savedCards = getConfiguredInvoiceCards(data);
+
+        if (forceFreshDraft || !Array.isArray(invoiceCardsModalDraft)) {
+            invoiceCardsModalDraft = savedCards.map(c => ({
+                id: c.id || uid(),
+                name: c.name || '',
+                cutoffDay: c.cutoffDay || 15,
+                paymentDay: c.paymentDay || 5
+            }));
+        }
+
+        const cards = invoiceCardsModalDraft;
 
         const renderRows = () => cards.map((c, idx) => `
             <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
@@ -2969,7 +3108,7 @@
 
                 <div id="invoice-cards-list" class="space-y-2.5 max-h-80 overflow-y-auto pr-1">
                     ${cards.length === 0
-                        ? '<p class="text-xs text-slate-400 text-center py-6">Aún no hay tarjetas configuradas. Agrega una abajo.</p>'
+                        ? '<p class="text-xs text-slate-400 text-center py-6">Aún no hay tarjetas configuradas. Agrega una abajo o guarda para dejar vacío.</p>'
                         : renderRows()}
                 </div>
 
@@ -2979,7 +3118,7 @@
                         <i class="ph ph-plus-circle text-base"></i> Agregar Tarjeta
                     </button>
                     <div class="flex items-center gap-2">
-                        <button type="button" onclick="closeModal()"
+                        <button type="button" onclick="invoiceCardsModalDraft = null; closeModal();"
                             class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">
                             Cancelar
                         </button>
@@ -2995,21 +3134,22 @@
     }
 
     function syncCardInputsFromModal() {
-        const data = getData();
-        const cards = getConfiguredInvoiceCards(data);
+        if (!Array.isArray(invoiceCardsModalDraft)) {
+            invoiceCardsModalDraft = [];
+        }
         const inputs = document.querySelectorAll('#invoice-cards-list [data-card-idx]');
         inputs.forEach(inp => {
             const idx = parseInt(inp.getAttribute('data-card-idx'), 10);
             const field = inp.getAttribute('data-field');
-            if (!cards[idx] || !field) return;
+            if (!invoiceCardsModalDraft[idx] || !field) return;
             if (field === 'name') {
-                cards[idx].name = inp.value.trim();
+                invoiceCardsModalDraft[idx].name = inp.value.trim();
             } else {
                 const n = parseInt(inp.value, 10);
-                cards[idx][field] = (!isNaN(n) && n >= 1 && n <= 31) ? n : 1;
+                invoiceCardsModalDraft[idx][field] = (!isNaN(n) && n >= 1 && n <= 31) ? n : 1;
             }
         });
-        return cards;
+        return invoiceCardsModalDraft;
     }
 
     function addConfiguredInvoiceCardRow() {
@@ -3020,17 +3160,24 @@
             cutoffDay: 9,
             paymentDay: 1
         });
-        openInvoiceCardsConfigModal();
+        openInvoiceCardsConfigModal(false);
     }
 
     function removeConfiguredInvoiceCard(idx) {
         const cards = syncCardInputsFromModal();
-        cards.splice(idx, 1);
-        openInvoiceCardsConfigModal();
+        if (idx >= 0 && idx < cards.length) {
+            cards.splice(idx, 1);
+        }
+        openInvoiceCardsConfigModal(false);
     }
 
     async function saveConfiguredInvoiceCards() {
         const data = getData();
+        if (!Array.isArray(data.removedInvoiceCardNames)) data.removedInvoiceCardNames = [];
+        if (!data.catalogs) data.catalogs = {};
+        if (!Array.isArray(data.catalogs.tarjetas)) data.catalogs.tarjetas = [];
+
+        const previousCards = getConfiguredInvoiceCards(data);
         const rawCards = syncCardInputsFromModal();
         const validCards = [];
         const seenNames = new Set();
@@ -3052,17 +3199,39 @@
                 paymentDay
             });
 
-            // Mantener sincronizado el catálogo de tarjetas si existe
+            data.removedInvoiceCardNames = data.removedInvoiceCardNames.filter(
+                n => String(n || '').trim().toLowerCase() !== key
+            );
+
             if (!data.catalogs.tarjetas.some(t => (typeof t === 'string' ? t : t.name).toLowerCase() === key)) {
                 data.catalogs.tarjetas.push({ id: uid(), name: cleanName });
             }
         }
 
-        data.invoiceCardsConfig = validCards;
+        previousCards.forEach(prev => {
+            const prevKey = String(prev.name || '').trim().toLowerCase();
+            if (prevKey && !seenNames.has(prevKey)) {
+                if (!data.removedInvoiceCardNames.some(n => String(n || '').trim().toLowerCase() === prevKey)) {
+                    data.removedInvoiceCardNames.push(prev.name);
+                }
+            }
+        });
 
-        // Si hay un borrador de factura abierto con tarjeta seleccionada, recalcular fecha de pago
+        data.invoiceCardsConfig = validCards;
+        invoiceCardsModalDraft = null;
+
         if (ui.invoiceDraft && ui.invoiceDraft.tarjetaNombre) {
-            applySelectedCardToInvoiceDraft(ui.invoiceDraft.tarjetaNombre, ui.invoiceDraft.fechaRegistro);
+            const stillExists = validCards.some(
+                c => c.name.toLowerCase() === String(ui.invoiceDraft.tarjetaNombre).trim().toLowerCase()
+            );
+            if (stillExists) {
+                applySelectedCardToInvoiceDraft(ui.invoiceDraft.tarjetaNombre, ui.invoiceDraft.fechaRegistro);
+            } else {
+                ui.invoiceDraft.tarjetaNombre = '';
+                ui.invoiceDraft.fechaPago = '';
+                ui.invoiceDraft.tarjetaCorteDia = '';
+                ui.invoiceDraft.tarjetaPagoDia = '';
+            }
         }
 
         logActivity('Facturas', 'CONFIGURAR', `Actualizó ${validCards.length} tarjeta(s) de corte y pago`);
@@ -3098,10 +3267,30 @@
             ui.editingInvoiceId = inv.id;
             ui.invoiceDraft = JSON.parse(JSON.stringify(inv));
             if (!ui.invoiceDraft.tarjetaNombre) ui.invoiceDraft.tarjetaNombre = '';
+            ui.invoiceDraft.items = (ui.invoiceDraft.items || []).map(it => ({
+                ...it,
+                hasExpiration: Boolean(it.hasExpiration || it.fechaCaducidad),
+                fechaCaducidad: it.fechaCaducidad || ''
+            }));
             ui.invoiceFormOpen = true;
             renderInvoicesModule();
             window.scrollTo({ top: 0, behavior: 'smooth' });
         });
+    }
+
+    function toggleInvoiceItemExpirationInput() {
+        const chk = document.getElementById('item-has-expiration');
+        const wrap = document.getElementById('item-expiration-wrap');
+        const dateInp = document.getElementById('item-fecha-caducidad');
+        if (!chk || !wrap) return;
+
+        const checked = Boolean(chk.checked);
+        wrap.classList.toggle('hidden', !checked);
+        if (!checked && dateInp) {
+            dateInp.value = '';
+        } else if (checked && dateInp && !dateInp.value) {
+            dateInp.focus();
+        }
     }
 
     function renderInvoicesModule() {
@@ -3109,8 +3298,8 @@
         const container = document.getElementById('module-content');
         const cats = data.catalogs;
         const configuredCards = getConfiguredInvoiceCards(data);
+        const cardSummaries = getInvoiceCardSummaries(data, configuredCards);
 
-        // Filtrar historial
         let filteredInvoices = [...data.invoices].sort((a, b) => b.fechaRegistro.localeCompare(a.fechaRegistro));
         if (ui.invoiceFilterDate) {
             filteredInvoices = filteredInvoices.filter(i => i.fechaRegistro === ui.invoiceFilterDate);
@@ -3154,6 +3343,9 @@
                         </button>
                     </div>
                 </div>
+
+                <!-- Tarjeta Superior de Tarjetas Configuradas -->
+                ${buildConfiguredCardsBannerHtml(cardSummaries)}
 
                 <!-- Formulario Desplegable de Factura -->
                 ${ui.invoiceFormOpen && draft ? `
@@ -3252,43 +3444,62 @@
                         ` : ''}
 
                         <!-- Fila Lateral para Agregar Artículos -->
-                        <div>
-                            <p class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Agregar Artículos a la Factura</p>
-                            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end bg-brand-50/40 p-4 rounded-2xl border border-brand-100">
-                                <div class="lg:col-span-3">
-                                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Artículo</label>
-                                    <select id="item-articulo" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
-                                        <option value="">Seleccionar...</option>
-                                        ${cats.articulos.map(a => `<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('')}
-                                    </select>
+                        <div class="space-y-3">
+                            <p class="text-xs font-bold uppercase tracking-wider text-slate-500">Agregar Artículos a la Factura</p>
+                            <div class="bg-brand-50/40 p-4 rounded-2xl border border-brand-100 space-y-3">
+                                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                                    <div class="lg:col-span-3">
+                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Artículo</label>
+                                        <select id="item-articulo" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
+                                            <option value="">Seleccionar...</option>
+                                            ${cats.articulos.map(a => `<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                    <div class="lg:col-span-2">
+                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Cantidad</label>
+                                        <input type="number" step="any" min="0.01" id="item-cantidad" oninput="calcDraftItemSubtotal()" placeholder="0"
+                                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
+                                    </div>
+                                    <div class="lg:col-span-2">
+                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Unidad</label>
+                                        <select id="item-unidad" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
+                                            <option value="">Seleccionar...</option>
+                                            ${cats.unidades.map(u => `<option value="${esc(u.name)}">${esc(u.name)}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                    <div class="lg:col-span-2">
+                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Precio Unit. (Q)</label>
+                                        <input type="number" step="any" min="0" id="item-precio" oninput="calcDraftItemSubtotal()" placeholder="0.00"
+                                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
+                                    </div>
+                                    <div class="lg:col-span-2">
+                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Subtotal (Q)</label>
+                                        <input type="text" id="item-subtotal" readonly value="Q 0.00"
+                                            class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-slate-100 font-bold text-slate-700 outline-none">
+                                    </div>
+                                    <div class="lg:col-span-1">
+                                        <button type="button" onclick="addDraftInvoiceItem()"
+                                            class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold transition flex items-center justify-center gap-1" title="Agregar artículo">
+                                            <i class="ph ph-plus-bold"></i>
+                                        </button>
+                                    </div>
                                 </div>
-                                <div class="lg:col-span-2">
-                                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Cantidad</label>
-                                    <input type="number" step="any" min="0.01" id="item-cantidad" oninput="calcDraftItemSubtotal()" placeholder="0"
-                                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
-                                </div>
-                                <div class="lg:col-span-2">
-                                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Unidad</label>
-                                    <select id="item-unidad" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
-                                        <option value="">Seleccionar...</option>
-                                        ${cats.unidades.map(u => `<option value="${esc(u.name)}">${esc(u.name)}</option>`).join('')}
-                                    </select>
-                                </div>
-                                <div class="lg:col-span-2">
-                                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Precio Unit. (Q)</label>
-                                    <input type="number" step="any" min="0" id="item-precio" oninput="calcDraftItemSubtotal()" placeholder="0.00"
-                                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white outline-none focus:border-brand-500">
-                                </div>
-                                <div class="lg:col-span-2">
-                                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Subtotal (Q)</label>
-                                    <input type="text" id="item-subtotal" readonly value="Q 0.00"
-                                        class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-slate-100 font-bold text-slate-700 outline-none">
-                                </div>
-                                <div class="lg:col-span-1">
-                                    <button type="button" onclick="addDraftInvoiceItem()"
-                                        class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold transition flex items-center justify-center gap-1">
-                                        <i class="ph ph-plus-bold"></i>
-                                    </button>
+
+                                <!-- Casilla opcional de Fecha de Caducidad -->
+                                <div class="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-brand-100/90">
+                                    <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                                        <input type="checkbox" id="item-has-expiration" onchange="toggleInvoiceItemExpirationInput()"
+                                            class="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500">
+                                        <span>Establecer fecha de caducidad</span>
+                                    </label>
+
+                                    <div id="item-expiration-wrap" class="hidden flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-amber-300">
+                                        <label for="item-fecha-caducidad" class="text-[11px] font-bold uppercase text-amber-800 whitespace-nowrap">
+                                            Fecha de Caducidad:
+                                        </label>
+                                        <input type="date" id="item-fecha-caducidad"
+                                            class="text-xs font-semibold text-slate-800 bg-transparent outline-none">
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -3301,6 +3512,7 @@
                                         <th class="px-4 py-3">Artículo</th>
                                         <th class="px-4 py-3 text-right">Cantidad</th>
                                         <th class="px-4 py-3">Unidad</th>
+                                        <th class="px-4 py-3">Caducidad</th>
                                         <th class="px-4 py-3 text-right">Precio (Q)</th>
                                         <th class="px-4 py-3 text-right">Subtotal (Q)</th>
                                         <th class="px-4 py-3 text-center">Acción</th>
@@ -3308,12 +3520,17 @@
                                 </thead>
                                 <tbody class="divide-y divide-slate-100">
                                     ${draft.items.length === 0 ? `
-                                        <tr><td colspan="6" class="px-4 py-8 text-center text-slate-400 text-xs">Agrega artículos en la barra superior para armar la factura.</td></tr>
+                                        <tr><td colspan="7" class="px-4 py-8 text-center text-slate-400 text-xs">Agrega artículos en la barra superior para armar la factura.</td></tr>
                                     ` : draft.items.map((it, idx) => `
                                         <tr class="hover:bg-slate-50/80">
                                             <td class="px-4 py-3 font-medium text-slate-800">${esc(it.articulo)}</td>
                                             <td class="px-4 py-3 text-right">${it.cantidad}</td>
                                             <td class="px-4 py-3 text-slate-600">${esc(it.unidad)}</td>
+                                            <td class="px-4 py-3 whitespace-nowrap text-xs">
+                                                ${(it.hasExpiration || it.fechaCaducidad) && it.fechaCaducidad
+                                                    ? `<span class="px-2 py-0.5 rounded-md font-semibold bg-amber-50 text-amber-800 border border-amber-200">${formatDateDisplay(it.fechaCaducidad)}</span>`
+                                                    : '<span class="text-slate-400">—</span>'}
+                                            </td>
                                             <td class="px-4 py-3 text-right">${formatQ(it.precio)}</td>
                                             <td class="px-4 py-3 text-right font-semibold text-slate-800">${formatQ(it.subtotal)}</td>
                                             <td class="px-4 py-3 text-center">
@@ -3471,18 +3688,27 @@
         const cantidad = parseFloat(document.getElementById('item-cantidad').value);
         const unidad = document.getElementById('item-unidad').value;
         const precio = parseFloat(document.getElementById('item-precio').value);
+        const hasExpiration = Boolean(document.getElementById('item-has-expiration')?.checked);
+        const fechaCaducidadRaw = (document.getElementById('item-fecha-caducidad')?.value || '').trim();
 
         if (!articulo || !unidad || isNaN(cantidad) || cantidad <= 0 || isNaN(precio) || precio < 0) {
             showToast('Completa Artículo, Cantidad, Unidad y Precio correctamente.', 'warning');
             return;
         }
+        if (hasExpiration && !fechaCaducidadRaw) {
+            showToast('Selecciona la fecha de caducidad o desmarca la casilla.', 'warning');
+            return;
+        }
+
         ui.invoiceDraft.items.push({
             id: uid(),
             articulo,
             cantidad,
             unidad,
             precio,
-            subtotal: +(cantidad * precio).toFixed(2)
+            subtotal: +(cantidad * precio).toFixed(2),
+            hasExpiration: hasExpiration && Boolean(fechaCaducidadRaw),
+            fechaCaducidad: hasExpiration ? fechaCaducidadRaw : ''
         });
         renderInvoicesModule();
     }
@@ -3532,6 +3758,7 @@
                                 <th class="px-3 py-2">Artículo</th>
                                 <th class="px-3 py-2 text-right">Cant.</th>
                                 <th class="px-3 py-2">Unidad</th>
+                                <th class="px-3 py-2">Caducidad</th>
                                 <th class="px-3 py-2 text-right">Precio</th>
                                 <th class="px-3 py-2 text-right">Subtotal</th>
                             </tr>
@@ -3542,6 +3769,7 @@
                                     <td class="px-3 py-2 font-medium">${esc(it.articulo)}</td>
                                     <td class="px-3 py-2 text-right">${it.cantidad}</td>
                                     <td class="px-3 py-2">${esc(it.unidad)}</td>
+                                    <td class="px-3 py-2 whitespace-nowrap">${it.fechaCaducidad ? `<span class="font-semibold text-amber-800">${formatDateDisplay(it.fechaCaducidad)}</span>` : '<span class="text-slate-400">—</span>'}</td>
                                     <td class="px-3 py-2 text-right">${formatQ(it.precio)}</td>
                                     <td class="px-3 py-2 text-right font-semibold">${formatQ(it.subtotal)}</td>
                                 </tr>
@@ -3568,6 +3796,15 @@
         const total = +(d.items.reduce((s, i) => s + i.subtotal, 0)).toFixed(2);
         const invoiceId = ui.editingInvoiceId || uid();
 
+        const normalizedItems = d.items.map(it => {
+            const fechaCaducidad = (it.hasExpiration || it.fechaCaducidad) ? String(it.fechaCaducidad || '').trim() : '';
+            return {
+                ...it,
+                hasExpiration: Boolean(fechaCaducidad),
+                fechaCaducidad
+            };
+        });
+
         const invoiceObj = {
             id: invoiceId,
             fechaRegistro: d.fechaRegistro,
@@ -3578,16 +3815,14 @@
             tarjetaPagoDia: d.tarjetaPagoDia || '',
             fechaPago: d.fechaPago,
             lugar: d.lugar,
-            items: d.items,
+            items: normalizedItems,
             total
         };
 
         if (ui.editingInvoiceId) {
             const idx = data.invoices.findIndex(i => i.id === invoiceId);
             if (idx !== -1) data.invoices[idx] = invoiceObj;
-            // Reemplazar lotes generados por esta factura
             data.inventoryLots = data.inventoryLots.filter(l => l.invoiceId !== invoiceId);
-            // Actualizar salida enlazada en Ingresos y Salidas
             const cfIdx = data.cashflowEntries.findIndex(c => c.invoiceId === invoiceId);
             const isCard = (invoiceObj.tipoPago || '').toLowerCase().includes('tarjeta');
             const cfObj = {
@@ -3607,7 +3842,6 @@
             logActivity('Facturas', 'MODIFICAR', `Modificó factura de ${invoiceObj.proveedor} por ${formatQ(invoiceObj.total)} (${invoiceObj.tipoPago})`);
         } else {
             data.invoices.push(invoiceObj);
-            // Enviar automáticamente al cuadro de Salidas en Ingresos y Salidas
             const isCard = (invoiceObj.tipoPago || '').toLowerCase().includes('tarjeta');
             data.cashflowEntries.push({
                 id: uid(),
@@ -3624,7 +3858,6 @@
             logActivity('Facturas', 'CREAR', `Registró factura de ${invoiceObj.proveedor} por ${formatQ(invoiceObj.total)} (${invoiceObj.tipoPago})`);
         }
 
-        // Crear lotes en inventario para cada artículo de la factura
         invoiceObj.items.forEach(item => {
             data.inventoryLots.push({
                 id: uid(),
@@ -3637,7 +3870,9 @@
                 precio: item.precio,
                 proveedor: invoiceObj.proveedor,
                 lugar: invoiceObj.lugar,
-                source: 'Factura'
+                source: 'Factura',
+                hasExpiration: Boolean(item.fechaCaducidad),
+                fechaCaducidad: item.fechaCaducidad || ''
             });
         });
 
@@ -3672,6 +3907,7 @@
                                 <th class="px-3 py-2.5">Artículo</th>
                                 <th class="px-3 py-2.5 text-right">Cantidad</th>
                                 <th class="px-3 py-2.5">Unidad</th>
+                                <th class="px-3 py-2.5">Caducidad</th>
                                 <th class="px-3 py-2.5 text-right">Precio Unit.</th>
                                 <th class="px-3 py-2.5 text-right">Subtotal</th>
                             </tr>
@@ -3682,6 +3918,7 @@
                                     <td class="px-3 py-2.5 font-semibold text-slate-800">${esc(it.articulo)}</td>
                                     <td class="px-3 py-2.5 text-right">${it.cantidad}</td>
                                     <td class="px-3 py-2.5">${esc(it.unidad)}</td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap">${it.fechaCaducidad ? `<span class="font-semibold text-amber-800">${formatDateDisplay(it.fechaCaducidad)}</span>` : '<span class="text-slate-400">—</span>'}</td>
                                     <td class="px-3 py-2.5 text-right">${formatQ(it.precio)}</td>
                                     <td class="px-3 py-2.5 text-right font-bold">${formatQ(it.subtotal)}</td>
                                 </tr>
@@ -3737,6 +3974,187 @@
         selectedSheetId: null
     };
 
+    const EXPIRATION_ALERT_DAYS = 7;
+
+    function getDismissedExpirationAlerts() {
+        const data = getData();
+        if (!Array.isArray(data.dismissedExpirationAlerts)) {
+            data.dismissedExpirationAlerts = [];
+        }
+        return data.dismissedExpirationAlerts;
+    }
+
+    function getExpirationAlertKey(lot) {
+        return `${String(lot.id || '')}::${String(lot.fechaCaducidad || '')}`;
+    }
+
+    function getExpirationDiffDays(fechaCaducidadStr) {
+        const expDate = parseIsoLocalDate(fechaCaducidadStr);
+        if (!expDate) return null;
+        const todayDate = parseIsoLocalDate(todayStr()) || new Date();
+        const msPerDay = 1000 * 60 * 60 * 24;
+        return Math.round((expDate.getTime() - todayDate.getTime()) / msPerDay);
+    }
+
+    function formatLotExpirationBadgeHtml(lot) {
+        const expStr = String(lot && lot.fechaCaducidad ? lot.fechaCaducidad : '').trim();
+        if (!expStr) {
+            return '';
+        }
+
+        const diffDays = getExpirationDiffDays(expStr);
+        let badgeClass = 'bg-amber-50 text-amber-800 border-amber-200';
+        let statusLabel = '';
+
+        if (diffDays !== null) {
+            if (diffDays < 0) {
+                badgeClass = 'bg-rose-50 text-rose-700 border-rose-200';
+                statusLabel = ` · Caducó hace ${Math.abs(diffDays)} día(s)`;
+            } else if (diffDays === 0) {
+                badgeClass = 'bg-rose-50 text-rose-700 border-rose-200';
+                statusLabel = ' · Caduca hoy';
+            } else if (diffDays <= EXPIRATION_ALERT_DAYS) {
+                badgeClass = 'bg-orange-50 text-orange-800 border-orange-200';
+                statusLabel = ` · En ${diffDays} día(s)`;
+            }
+        }
+
+        return `
+            <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-bold border ${badgeClass}">
+                <i class="ph ph-calendar-x text-xs"></i>
+                Caduca: ${formatDateDisplay(expStr)}${statusLabel}
+            </span>
+        `;
+    }
+
+    function getExpiringInventoryAlerts(fullSummary) {
+        const dismissedSet = new Set(getDismissedExpirationAlerts());
+        const alerts = [];
+
+        fullSummary.forEach(item => {
+            const activeLots = (item.lots || []).filter(l => (Number(l.remainingQty) || 0) > 0 && l.fechaCaducidad);
+            activeLots.forEach(lot => {
+                const diffDays = getExpirationDiffDays(lot.fechaCaducidad);
+                if (diffDays === null || diffDays > EXPIRATION_ALERT_DAYS) return;
+
+                const alertKey = getExpirationAlertKey(lot);
+                if (dismissedSet.has(alertKey)) return;
+
+                alerts.push({
+                    alertKey,
+                    lotId: lot.id,
+                    lotNumber: lot.lotNumber,
+                    articulo: item.articulo,
+                    remainingQty: lot.remainingQty,
+                    unidad: lot.unidad,
+                    fechaCaducidad: lot.fechaCaducidad,
+                    diffDays
+                });
+            });
+        });
+
+        return alerts.sort((a, b) => a.fechaCaducidad.localeCompare(b.fechaCaducidad) || a.articulo.localeCompare(b.articulo));
+    }
+
+    async function dismissExpirationAlert(alertKey) {
+        if (!alertKey) return;
+        const data = getData();
+        if (!Array.isArray(data.dismissedExpirationAlerts)) {
+            data.dismissedExpirationAlerts = [];
+        }
+        if (!data.dismissedExpirationAlerts.includes(alertKey)) {
+            data.dismissedExpirationAlerts.push(alertKey);
+        }
+        await persistState();
+        renderInventoryModule();
+    }
+
+    async function dismissAllExpirationAlerts(encodedKeys) {
+        let keys = [];
+        try {
+            keys = JSON.parse(decodeURIComponent(encodedKeys));
+        } catch (err) {
+            keys = [];
+        }
+        if (!Array.isArray(keys) || keys.length === 0) return;
+
+        const data = getData();
+        if (!Array.isArray(data.dismissedExpirationAlerts)) {
+            data.dismissedExpirationAlerts = [];
+        }
+        keys.forEach(k => {
+            if (k && !data.dismissedExpirationAlerts.includes(k)) {
+                data.dismissedExpirationAlerts.push(k);
+            }
+        });
+        await persistState();
+        renderInventoryModule();
+    }
+
+    function buildExpirationAlertsBannerHtml(alerts) {
+        if (!Array.isArray(alerts) || alerts.length === 0) {
+            return '';
+        }
+
+        const encodedAllKeys = encodeURIComponent(JSON.stringify(alerts.map(a => a.alertKey)));
+
+        return `
+            <div class="bg-amber-50 border border-amber-300 rounded-3xl p-4 sm:p-5 shadow-sm space-y-3 animate-fade-in">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                            <i class="ph ph-warning-octagon text-xl"></i>
+                        </div>
+                        <div>
+                            <h3 class="text-sm font-bold text-amber-950">
+                                Aviso de Caducidad Próxima (${alerts.length})
+                            </h3>
+                            <p class="text-xs text-amber-800">
+                                Los siguientes lotes existentes están por caducar o ya alcanzaron su fecha límite. Revísalos y presiona <b>Aceptar</b> para descartar el aviso.
+                            </p>
+                        </div>
+                    </div>
+                    ${alerts.length > 1 ? `
+                        <button type="button" onclick="dismissAllExpirationAlerts('${encodedAllKeys}')"
+                            class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition shrink-0">
+                            Aceptar todos
+                        </button>
+                    ` : ''}
+                </div>
+
+                <div class="space-y-2">
+                    ${alerts.map(al => {
+                        const statusText = al.diffDays < 0
+                            ? `Caducó hace ${Math.abs(al.diffDays)} día(s) (${formatDateDisplay(al.fechaCaducidad)})`
+                            : al.diffDays === 0
+                                ? `Caduca hoy (${formatDateDisplay(al.fechaCaducidad)})`
+                                : `Caduca en ${al.diffDays} día(s) (${formatDateDisplay(al.fechaCaducidad)})`;
+
+                        return `
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-amber-200/90 rounded-2xl px-4 py-3">
+                                <div class="min-w-0">
+                                    <p class="text-xs sm:text-sm font-bold text-slate-800">
+                                        ${esc(al.articulo)}
+                                        <span class="ml-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600">
+                                            Lote #${al.lotNumber} · ${al.remainingQty} ${esc(al.unidad)}
+                                        </span>
+                                    </p>
+                                    <p class="text-xs font-semibold ${al.diffDays <= 0 ? 'text-rose-700' : 'text-amber-800'} mt-0.5">
+                                        ${statusText}
+                                    </p>
+                                </div>
+                                <button type="button" onclick="dismissExpirationAlert('${esc(al.alertKey)}')"
+                                    class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shrink-0 self-end sm:self-center">
+                                    Aceptar
+                                </button>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            </div>
+        `;
+    }
+
     function getDailySaleSheets() {
         const data = getData();
         if (!Array.isArray(data.dailySaleSheets)) data.dailySaleSheets = [];
@@ -3771,6 +4189,9 @@
             entry.totalQty = +(entry.totalQty + (Number(lot.remainingQty) || 0)).toFixed(4);
             entry.unidad = lot.unidad || entry.unidad;
             const lotNumber = entry.lots.length + 1;
+            const hasExpiration = Boolean(lot.fechaCaducidad || lot.hasExpiration);
+            const fechaCaducidad = String(lot.fechaCaducidad || '').trim();
+
             if (lot.source === 'Factura') {
                 entry.lastPrice = lot.precio;
                 entry.lastPlace = lot.lugar;
@@ -3786,10 +4207,27 @@
                     lotNumber
                 });
             }
-            entry.lots.push({ ...lot, lotNumber });
+            entry.lots.push({
+                ...lot,
+                lotNumber,
+                hasExpiration,
+                fechaCaducidad
+            });
         });
 
-        return Object.values(map).sort((a, b) => a.articulo.localeCompare(b.articulo));
+        return Object.values(map)
+            .map(entry => {
+                const activeExpirations = entry.lots
+                    .filter(l => (Number(l.remainingQty) || 0) > 0 && l.fechaCaducidad)
+                    .map(l => l.fechaCaducidad)
+                    .sort((a, b) => a.localeCompare(b));
+                return {
+                    ...entry,
+                    nextExpirationDate: activeExpirations[0] || '',
+                    activeExpirationsCount: activeExpirations.length
+                };
+            })
+            .sort((a, b) => a.articulo.localeCompare(b.articulo));
     }
 
     function renderInventoryModule() {
@@ -3802,7 +4240,8 @@
             summary = summary.filter(s =>
                 s.articulo.toLowerCase().includes(q) ||
                 (s.lastPlace || '').toLowerCase().includes(q) ||
-                (s.lastSupplier || '').toLowerCase().includes(q)
+                (s.lastSupplier || '').toLowerCase().includes(q) ||
+                (s.nextExpirationDate || '').toLowerCase().includes(q)
             );
         }
 
@@ -3813,6 +4252,8 @@
             ui.invSuggestEnd = todayStr();
         }
 
+        const expirationAlerts = getExpiringInventoryAlerts(fullSummary);
+        const expirationBannerHtml = buildExpirationAlertsBannerHtml(expirationAlerts);
         const suggestionPanelHtml = ui.invSuggestOpen ? buildSuggestedPurchaseHtml(fullSummary) : '';
 
         container.innerHTML = `
@@ -3820,7 +4261,7 @@
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
                         <h2 class="text-xl font-bold text-slate-800">Control de Inventario y Lotes</h2>
-                        <p class="text-xs text-slate-500">Haz clic en cualquier artículo para ver el desglose por fecha de compra y cambios de precio.</p>
+                        <p class="text-xs text-slate-500">Haz clic en cualquier artículo para ver el desglose por fecha de compra, caducidad por lote y cambios de precio.</p>
                     </div>
                     <div class="flex flex-wrap items-center gap-2.5">
                         <button onclick="toggleInventorySuggestionPanel()"
@@ -3835,6 +4276,9 @@
                         </button>
                     </div>
                 </div>
+
+                <!-- Aviso Superior Descartable de Caducidad Próxima -->
+                ${expirationBannerHtml}
 
                 <!-- Panel Desplegable de Cálculo Sugerido de Compra -->
                 ${suggestionPanelHtml}
@@ -3855,6 +4299,7 @@
                                 <tr>
                                     <th class="px-5 py-3.5">Artículo</th>
                                     <th class="px-5 py-3.5 text-right">Existencia Actual</th>
+                                    <th class="px-5 py-3.5">Fecha Caducidad</th>
                                     <th class="px-5 py-3.5 text-right">Último Precio</th>
                                     <th class="px-5 py-3.5">Último Lugar de Compra</th>
                                     <th class="px-5 py-3.5">Último Proveedor</th>
@@ -3863,9 +4308,12 @@
                             </thead>
                             <tbody class="divide-y divide-slate-100">
                                 ${summary.length === 0 ? `
-                                    <tr><td colspan="6" class="px-5 py-10 text-center text-slate-400">No hay productos en inventario. Ingresa una factura para comenzar.</td></tr>
+                                    <tr><td colspan="7" class="px-5 py-10 text-center text-slate-400">No hay productos en inventario. Ingresa una factura para comenzar.</td></tr>
                                 ` : summary.map(item => {
                                     const activeLotsCount = item.lots.filter(l => l.remainingQty > 0).length;
+                                    const expBadge = item.nextExpirationDate
+                                        ? formatLotExpirationBadgeHtml({ fechaCaducidad: item.nextExpirationDate })
+                                        : '<span class="text-xs text-slate-400">—</span>';
                                     return `
                                         <tr onclick="openArticleDetailModal(decodeURIComponent('${encodeURIComponent(item.articulo)}'))" class="hover:bg-brand-50/40 cursor-pointer transition">
                                             <td class="px-5 py-3.5 font-bold text-slate-800">${esc(item.articulo)}</td>
@@ -3873,6 +4321,10 @@
                                                 <span class="px-2.5 py-1 rounded-lg font-bold ${item.totalQty > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-600'}">
                                                     ${item.totalQty} ${esc(item.unidad)}
                                                 </span>
+                                            </td>
+                                            <td class="px-5 py-3.5 whitespace-nowrap">
+                                                ${expBadge}
+                                                ${item.activeExpirationsCount > 1 ? `<span class="block text-[10px] text-slate-400 mt-0.5">${item.activeExpirationsCount} lotes con fecha</span>` : ''}
                                             </td>
                                             <td class="px-5 py-3.5 text-right font-semibold text-slate-800">${formatQ(item.lastPrice)}</td>
                                             <td class="px-5 py-3.5 text-slate-600">${esc(item.lastPlace || '—')}</td>
@@ -4145,7 +4597,7 @@
     function openArticleDetailModal(articleName) {
         const summary = getInventorySummary().find(s => s.articulo === articleName);
         if (!summary) return;
-        const activeLots = summary.lots.filter(l => l.remainingQty > 0);
+        const activeLots = summary.lots.filter(l => (Number(l.remainingQty) || 0) > 0);
 
         ui.articleDetailFilter = {
             articleName,
@@ -4185,21 +4637,25 @@
                         <p class="text-xs text-slate-400 bg-slate-50 p-4 rounded-xl">No hay existencias disponibles actualmente (stock en 0).</p>
                     ` : `
                         <div class="space-y-2">
-                            ${activeLots.map(lot => `
-                                <div class="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-2xl border border-slate-200 bg-white">
-                                    <div>
-                                        <p class="text-sm font-bold text-slate-800 flex items-center gap-2">
-                                            <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-brand-50 text-brand-700 border border-brand-100">Lote #${lot.lotNumber}</span>
-                                            <span>${lot.remainingQty} ${esc(lot.unidad)}</span>
-                                            <span class="text-xs font-normal text-slate-400">(de ${lot.initialQty} comprados)</span>
-                                        </p>
-                                        <p class="text-xs text-slate-500 mt-0.5">
-                                            Fecha: <b>${formatDateDisplay(lot.date)}</b> · ${esc(lot.lugar || lot.source)} ${lot.proveedor ? `(${esc(lot.proveedor)})` : ''}
-                                        </p>
+                            ${activeLots.map(lot => {
+                                const expBadgeHtml = lot.fechaCaducidad ? formatLotExpirationBadgeHtml(lot) : '';
+                                return `
+                                    <div class="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-2xl border border-slate-200 bg-white">
+                                        <div class="space-y-1">
+                                            <p class="text-sm font-bold text-slate-800 flex flex-wrap items-center gap-2">
+                                                <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-brand-50 text-brand-700 border border-brand-100">Lote #${lot.lotNumber}</span>
+                                                <span>${lot.remainingQty} ${esc(lot.unidad)}</span>
+                                                <span class="text-xs font-normal text-slate-400">(de ${lot.initialQty} comprados)</span>
+                                                ${expBadgeHtml}
+                                            </p>
+                                            <p class="text-xs text-slate-500">
+                                                Fecha: <b>${formatDateDisplay(lot.date)}</b> · ${esc(lot.lugar || lot.source)} ${lot.proveedor ? `(${esc(lot.proveedor)})` : ''}
+                                            </p>
+                                        </div>
+                                        <span class="px-3 py-1 rounded-xl text-xs font-bold bg-slate-100 text-slate-700">${formatQ(lot.precio)} c/u</span>
                                     </div>
-                                    <span class="px-3 py-1 rounded-xl text-xs font-bold bg-slate-100 text-slate-700">${formatQ(lot.precio)} c/u</span>
-                                </div>
-                            `).join('')}
+                                `;
+                            }).join('')}
                         </div>
                     `}
                 </div>
@@ -5132,6 +5588,118 @@
         return p;
     }
 
+    function getCashflowCardSummaries(data, configuredCards) {
+        const cashflow = Array.isArray(data.cashflowEntries) ? data.cashflowEntries : [];
+        const invoices = Array.isArray(data.invoices) ? data.invoices : [];
+
+        return configuredCards.map(card => {
+            const cardNameClean = String(card.name || '').trim();
+            const cardKey = cardNameClean.toLowerCase();
+
+            const matchingEntries = cashflow.filter(cf => {
+                const pagoLower = String(cf.tipoPago || '').toLowerCase();
+                const isCardPago = pagoLower.includes('tarjeta') || Boolean(String(cf.tarjetaNombre || '').trim());
+                if (!isCardPago) return false;
+
+                const cfCardKey = String(cf.tarjetaNombre || '').trim().toLowerCase();
+                if (cfCardKey) return cfCardKey === cardKey;
+
+                const descLower = String(cf.descripcion || '').toLowerCase();
+                if (descLower.includes(`(${cardKey})`) || descLower.includes(cardKey)) return true;
+
+                if (cf.invoiceId) {
+                    const linkedInv = invoices.find(i => i.id === cf.invoiceId);
+                    if (linkedInv && String(linkedInv.tarjetaNombre || '').trim().toLowerCase() === cardKey) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+
+            const pendingEntries = matchingEntries.filter(cf => {
+                if (cf.type === 'ingreso') return false;
+                const est = String(cf.estado || '').trim().toLowerCase();
+                return est !== 'pagado' && est !== 'pagada';
+            });
+
+            const accumulatedAmount = +pendingEntries
+                .reduce((sum, cf) => sum + (Number(cf.monto) || 0), 0)
+                .toFixed(2);
+
+            const sourceForDates = pendingEntries.length > 0 ? pendingEntries : matchingEntries;
+            const paymentDates = sourceForDates
+                .map(cf => {
+                    if (cf.fechaPago) return cf.fechaPago;
+                    const refDate = cf.date || todayStr();
+                    const calc = typeof calculateCardBillingInfo === 'function'
+                        ? calculateCardBillingInfo(refDate, card.cutoffDay, card.paymentDay)
+                        : { fechaPago: '' };
+                    return calc.fechaPago || '';
+                })
+                .filter(Boolean)
+                .sort((a, b) => a.localeCompare(b));
+
+            let nextPaymentDate = paymentDates.length > 0 ? paymentDates[0] : '';
+            if (!nextPaymentDate && typeof calculateCardBillingInfo === 'function') {
+                nextPaymentDate = calculateCardBillingInfo(todayStr(), card.cutoffDay, card.paymentDay).fechaPago;
+            }
+
+            return {
+                id: card.id,
+                name: cardNameClean,
+                cutoffDay: card.cutoffDay,
+                paymentDay: card.paymentDay,
+                accumulatedAmount,
+                pendingCount: pendingEntries.length,
+                nextPaymentDate
+            };
+        });
+    }
+
+    function onCashflowPagoChange() {
+        const pagoSel = document.getElementById('cf-pago');
+        const cardBox = document.getElementById('cf-card-selector-box');
+        const estadoSel = document.getElementById('cf-estado');
+        const formEl = document.getElementById('cf-entry-form');
+        if (!pagoSel || !cardBox) return;
+
+        const isTarjeta = String(pagoSel.value || '').toLowerCase().includes('tarjeta');
+        cardBox.classList.toggle('hidden', !isTarjeta);
+
+        if (isTarjeta) {
+            const isEditing = Boolean(formEl && formEl.dataset.editing === 'true');
+            if (!isEditing && estadoSel && estadoSel.value.trim().toLowerCase() === 'pagado') {
+                const pendOpt = Array.from(estadoSel.options).find(o => o.value.trim().toLowerCase() === 'pendiente');
+                if (pendOpt) {
+                    estadoSel.value = pendOpt.value;
+                    onCashflowEstadoChange();
+                }
+            }
+            onCashflowCardChange();
+        }
+    }
+
+    function onCashflowCardChange() {
+        const cardSel = document.getElementById('cf-tarjeta-nombre');
+        const fechaRegInp = document.getElementById('cf-date');
+        const fechaPagoInp = document.getElementById('cf-fecha-pago');
+        if (!cardSel || !fechaPagoInp) return;
+
+        const opt = cardSel.options[cardSel.selectedIndex];
+        if (!opt || !opt.value) return;
+
+        const cutoffDay = parseInt(opt.dataset.cutoff, 10) || 15;
+        const paymentDay = parseInt(opt.dataset.payment, 10) || 5;
+        const baseDate = (fechaRegInp && fechaRegInp.value) ? fechaRegInp.value : todayStr();
+
+        if (typeof calculateCardBillingInfo === 'function') {
+            const calc = calculateCardBillingInfo(baseDate, cutoffDay, paymentDay);
+            if (calc.fechaPago) {
+                fechaPagoInp.value = calc.fechaPago;
+            }
+        }
+    }
+
     function getAutoInstallmentExitsForRange(startDate, endDate) {
         const data = getData();
         const autoRows = [];
@@ -5147,6 +5715,7 @@
                             clasificacion: 'Cuota de Tarjeta',
                             monto: cuota.monto,
                             tipoPago: `Tarjeta (${inst.tarjeta})`,
+                            tarjetaNombre: inst.tarjeta || '',
                             estado: 'Pagado',
                             fechaPago: cuota.fechaPagoReal
                         });
@@ -5184,7 +5753,6 @@
         if (!Array.isArray(data.capitalUsages)) data.capitalUsages = [];
         if (!Array.isArray(data.investmentPartners)) data.investmentPartners = [];
 
-        // Sincronizar socios existentes a partir de aportes previos si aún no están en el catálogo
         data.capitalContributions.forEach(c => {
             const name = (c.contributorName || '').trim();
             if (!name) return;
@@ -5522,7 +6090,7 @@
                                         </td>
                                         <td class="px-3.5 py-2.5 font-semibold text-white">${esc(r.descripcion)}</td>
                                         <td class="px-3.5 py-2.5 text-slate-300">${esc(r.clasificacion)}</td>
-                                        <td class="px-3.5 py-2.5 text-slate-300">${esc(r.tipoPago)}</td>
+                                        <td class="px-3.5 py-2.5 text-slate-300">${esc(r.tipoPago)}${r.tarjetaNombre ? ` · ${esc(r.tarjetaNombre)}` : ''}</td>
                                         <td class="px-3.5 py-2.5 whitespace-nowrap">
                                             <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${(r.estado || '').toLowerCase() === 'pendiente' ? 'bg-amber-950 text-amber-300 border border-amber-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}">
                                                 ${esc(r.estado)}
@@ -5769,6 +6337,12 @@
         const period = getActivePeriod();
         if (!period) return;
 
+        const configuredCards = typeof getConfiguredInvoiceCards === 'function' ? getConfiguredInvoiceCards(data) : [];
+        const cardSummaries = getCashflowCardSummaries(data, configuredCards);
+        const cardsBannerHtml = typeof buildConfiguredCardsBannerHtml === 'function'
+            ? buildConfiguredCardsBannerHtml(cardSummaries)
+            : '';
+
         const totals = getPeriodCashflowTotals(data, period);
         const {
             ingresos,
@@ -5806,7 +6380,7 @@
                         </td>
                         <td class="px-3 py-2.5 text-xs text-slate-500">${esc(r.clasificacion)}</td>
                         <td class="px-3 py-2.5 text-xs font-bold text-right whitespace-nowrap ${type === 'ingreso' ? 'text-emerald-700' : 'text-rose-700'}">${formatQ(r.monto)}</td>
-                        <td class="px-3 py-2.5 text-xs text-slate-600">${esc(r.tipoPago)}</td>
+                        <td class="px-3 py-2.5 text-xs text-slate-600">${esc(r.tipoPago)}${r.tarjetaNombre ? ` · <span class="font-semibold text-purple-700">${esc(r.tarjetaNombre)}</span>` : ''}</td>
                         <td class="px-3 py-2.5 text-xs">
                             ${r.isAutoInstallment ? `
                                 <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-700">Pagado</span>
@@ -5898,6 +6472,9 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Panel de Tarjetas Configuradas (Facturas y Movimientos con Tarjeta) -->
+                ${cardsBannerHtml}
 
                 <!-- Herramienta Desplegable de Revisión Detallada -->
                 ${auditPanelHtml}
@@ -6056,7 +6633,6 @@
                     </div>
 
                     <div class="p-5 space-y-5">
-                        <!-- Indicadores Clave del Fondo de Inversión -->
                         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                             <div class="p-3.5 rounded-2xl bg-slate-950/80 border border-amber-500/40">
                                 <span class="text-amber-300 font-semibold block">Inversión Acumulada</span>
@@ -6080,7 +6656,6 @@
                             </div>
                         </div>
 
-                        <!-- Gráfica de Evolución de la Inversión y Uso en el Tiempo -->
                         <div class="rounded-2xl border border-slate-800 bg-slate-950/75 p-4 space-y-2">
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div>
@@ -6097,7 +6672,6 @@
                             `}
                         </div>
 
-                        <!-- Tabla de Aportes del Periodo -->
                         <div class="space-y-2">
                             <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Aportes Registrados en el Periodo (${esc(period.name)})</h4>
                             <div class="overflow-x-auto rounded-2xl border border-slate-800">
@@ -6144,7 +6718,6 @@
                             </div>
                         </div>
 
-                        <!-- Tabla de Utilización del Fondo de Inversión -->
                         <div class="space-y-2">
                             <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Utilización del Fondo de Inversión en el Periodo (${esc(period.name)})</h4>
                             <div class="overflow-x-auto rounded-2xl border border-slate-800">
@@ -6182,7 +6755,6 @@
                             </div>
                         </div>
 
-                        <!-- Historial por Socio / Inversionista según Periodo -->
                         ${buildPartnerHistoryPanelHtml(data, capMetrics)}
                     </div>
                 </div>
@@ -7050,15 +7622,20 @@
         const entry = entryId ? data.cashflowEntries.find(e => e.id === entryId) : null;
         const period = getActivePeriod();
         const defaultDate = (todayStr() >= period.startDate && todayStr() <= period.endDate) ? todayStr() : period.startDate;
+        const configuredCards = typeof getConfiguredInvoiceCards === 'function' ? getConfiguredInvoiceCards(data) : [];
+
+        const initialPago = entry ? entry.tipoPago : (cats.tiposPago[0] ? cats.tiposPago[0].name : '');
+        const isTarjetaInitial = String(initialPago || '').toLowerCase().includes('tarjeta');
+        const initialCardName = entry ? (entry.tarjetaNombre || '') : '';
 
         const descList = cats.descripciones || [];
 
         const html = `
-            <form id="cf-entry-form" class="space-y-4">
+            <form id="cf-entry-form" data-editing="${entryId ? 'true' : 'false'}" class="space-y-4">
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                         <label class="block text-xs font-semibold text-slate-600 mb-1">Fecha *</label>
-                        <input type="date" id="cf-date" required value="${esc(entry ? entry.date : defaultDate)}"
+                        <input type="date" id="cf-date" required onchange="onCashflowCardChange()" value="${esc(entry ? entry.date : defaultDate)}"
                             class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
                     </div>
                     <div>
@@ -7090,9 +7667,9 @@
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
                         <label class="block text-xs font-semibold text-slate-600 mb-1">Tipo de Pago *</label>
-                        <select id="cf-pago" required
+                        <select id="cf-pago" required onchange="onCashflowPagoChange()"
                             class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:border-brand-500 outline-none">
-                            ${cats.tiposPago.map(t => `<option value="${esc(t.name)}" ${entry && entry.tipoPago === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+                            ${cats.tiposPago.map(t => `<option value="${esc(t.name)}" ${initialPago === t.name ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
                         </select>
                     </div>
                     <div>
@@ -7109,6 +7686,33 @@
                     </div>
                 </div>
 
+                <!-- Selector de Tarjeta Configurada (visible al elegir Tarjeta) -->
+                <div id="cf-card-selector-box" class="${isTarjetaInitial ? '' : 'hidden'} bg-purple-50 border border-purple-200 rounded-2xl p-3.5 space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <label class="block text-xs font-bold text-purple-900">Tarjeta Configurada (Módulo de Facturas)</label>
+                        ${typeof openInvoiceCardsConfigModal === 'function' ? `
+                            <button type="button" onclick="openInvoiceCardsConfigModal()" class="text-[11px] font-bold text-purple-700 hover:underline">
+                                + Configurar / Gestionar Tarjetas
+                            </button>
+                        ` : ''}
+                    </div>
+                    ${configuredCards.length === 0 ? `
+                        <p class="text-xs text-purple-800">
+                            No hay tarjetas configuradas todavía. Puedes configurarlas desde <b>Ingreso de Facturas → Configurar Tarjetas</b> o continuar sin asignar tarjeta específica.
+                        </p>
+                    ` : `
+                        <select id="cf-tarjeta-nombre" onchange="onCashflowCardChange()"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-purple-300 text-sm font-semibold bg-white text-slate-800 focus:border-purple-500 outline-none">
+                            <option value="">Seleccionar tarjeta configurada...</option>
+                            ${configuredCards.map(c => `
+                                <option value="${esc(c.name)}" data-cutoff="${c.cutoffDay}" data-payment="${c.paymentDay}" ${initialCardName.toLowerCase() === String(c.name || '').toLowerCase() ? 'selected' : ''}>
+                                    ${esc(c.name)} (Corte día ${c.cutoffDay} · Pago día ${c.paymentDay})
+                                </option>
+                            `).join('')}
+                        </select>
+                    `}
+                </div>
+
                 <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
                     <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
                     <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white ${type === 'ingreso' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}">
@@ -7121,6 +7725,11 @@
 
         document.getElementById('cf-entry-form').onsubmit = async (e) => {
             e.preventDefault();
+            const tipoPagoVal = document.getElementById('cf-pago').value;
+            const isTarjeta = String(tipoPagoVal || '').toLowerCase().includes('tarjeta');
+            const cardSel = document.getElementById('cf-tarjeta-nombre');
+            const tarjetaNombre = (isTarjeta && cardSel) ? String(cardSel.value || '').trim() : '';
+
             const obj = {
                 id: entry ? entry.id : uid(),
                 type,
@@ -7128,7 +7737,8 @@
                 descripcion: document.getElementById('cf-desc').value,
                 clasificacion: document.getElementById('cf-clasif').value,
                 monto: +(parseFloat(document.getElementById('cf-monto').value) || 0).toFixed(2),
-                tipoPago: document.getElementById('cf-pago').value,
+                tipoPago: tipoPagoVal,
+                tarjetaNombre,
                 estado: document.getElementById('cf-estado').value,
                 fechaPago: document.getElementById('cf-fecha-pago').value
             };
