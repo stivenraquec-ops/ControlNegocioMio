@@ -2559,7 +2559,7 @@
         }, 30);
     }
 
-    // =========================================================================
+// =========================================================================
     // 9. MÓDULO 1: CATÁLOGOS (AGREGAR, EDITAR, ELIMINAR Y ACTUALIZAR ENLACES)
     // =========================================================================
     const CATALOG_TABS = [
@@ -2575,12 +2575,58 @@
         { key: 'descripciones', label: 'Descripciones (Ingresos/Salidas)', icon: 'ph-link' }
     ];
 
+    let catalogSearchQuery = '';
+    let catalogSearchTabKey = '';
+
+    function normalizeCatalogName(str) {
+        return String(str || '')
+            .trim()
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/\s+/g, ' ');
+    }
+
+    function onCatalogSearchInput(val) {
+        const data = getData();
+        const currentTab = CATALOG_TABS.find(t => t.key === ui.activeCatalogTab) || CATALOG_TABS[0];
+        catalogSearchTabKey = currentTab.key;
+        catalogSearchQuery = val;
+        renderCatalogsModule();
+        const inp = document.getElementById('cat-list-search');
+        if (inp) {
+            inp.focus();
+            inp.setSelectionRange(val.length, val.length);
+        }
+    }
+
+    function clearCatalogSearch() {
+        catalogSearchQuery = '';
+        renderCatalogsModule();
+    }
+
     function renderCatalogsModule() {
         const data = getData();
         const container = document.getElementById('module-content');
         const currentTab = CATALOG_TABS.find(t => t.key === ui.activeCatalogTab) || CATALOG_TABS[0];
+
+        if (catalogSearchTabKey !== currentTab.key) {
+            catalogSearchQuery = '';
+            catalogSearchTabKey = currentTab.key;
+        }
+
         const list = data.catalogs[currentTab.key] || [];
         const isDescTab = currentTab.key === 'descripciones';
+        const qNorm = normalizeCatalogName(catalogSearchQuery);
+        const filteredList = qNorm
+            ? list.filter(item =>
+                normalizeCatalogName(item.name).includes(qNorm) ||
+                (isDescTab && (
+                    normalizeCatalogName(item.clasificacion).includes(qNorm) ||
+                    normalizeCatalogName(item.tipo).includes(qNorm)
+                ))
+            )
+            : list;
 
         container.innerHTML = `
             <div class="space-y-6">
@@ -2590,7 +2636,7 @@
                         ${CATALOG_TABS.map(t => {
                             const active = t.key === currentTab.key;
                             return `
-                                <button onclick="ui.activeCatalogTab='${t.key}'; renderCatalogsModule();"
+                                <button onclick="ui.activeCatalogTab='${t.key}'; catalogSearchQuery=''; catalogSearchTabKey='${t.key}'; renderCatalogsModule();"
                                     class="px-3.5 py-2 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 ${active ? 'bg-brand-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
                                     <i class="ph ${t.icon} text-base"></i>
                                     <span>${t.label}</span>
@@ -2618,35 +2664,56 @@
                         </button>
                     </div>
 
-                    <div class="p-6">
-                        ${list.length === 0 ? `
-                            <div class="text-center py-10 text-slate-400">
+                    <div class="p-6 space-y-4">
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div class="relative flex-1 max-w-md">
+                                <i class="ph ph-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-base"></i>
+                                <input type="text" id="cat-list-search" value="${esc(catalogSearchQuery)}"
+                                    oninput="onCatalogSearchInput(this.value)"
+                                    placeholder="Buscar en ${esc(currentTab.label.toLowerCase())} por nombre..."
+                                    class="w-full pl-10 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white text-xs font-medium text-slate-800 focus:border-brand-500 outline-none transition">
+                                ${catalogSearchQuery ? `
+                                    <button type="button" onclick="clearCatalogSearch()" title="Limpiar búsqueda"
+                                        class="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
+                                        <i class="ph ph-x-circle text-base"></i>
+                                    </button>
+                                ` : ''}
+                            </div>
+                            <span class="text-xs font-semibold text-slate-500">
+                                ${qNorm ? `Mostrando ${filteredList.length} de ${list.length}` : `${list.length} registro(s)`}
+                            </span>
+                        </div>
+
+                        ${filteredList.length === 0 ? `
+                            <div class="text-center py-10 text-slate-400 rounded-2xl border border-dashed border-slate-200">
                                 <i class="ph ph-folder-open text-4xl mb-2"></i>
-                                <p class="text-sm">No hay elementos registrados en esta lista.</p>
+                                <p class="text-sm">${qNorm ? `No se encontraron coincidencias para "${esc(catalogSearchQuery)}".` : 'No hay elementos registrados en esta lista.'}</p>
                             </div>
                         ` : `
-                            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                                ${list.map(item => `
-                                    <div class="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/60 hover:bg-white hover:shadow-sm transition">
-                                        <div class="min-w-0">
-                                            <p class="text-sm font-semibold text-slate-800 truncate">${esc(item.name)}</p>
-                                            ${isDescTab ? `
-                                                <div class="flex flex-wrap items-center gap-1.5 mt-1">
-                                                    <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-brand-50 text-brand-700">${esc(item.clasificacion || 'Sin clasificación')}</span>
-                                                    <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold ${item.tipo === 'ingreso' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">${item.tipo === 'ingreso' ? 'Ingreso' : 'Salida'}</span>
-                                                </div>
-                                            ` : ''}
+                            <div class="overflow-y-auto max-h-96 pr-1">
+                                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                    ${filteredList.map(item => `
+                                        <div class="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/60 hover:bg-white hover:shadow-sm transition">
+                                            <div class="min-w-0">
+                                                <p class="text-sm font-semibold text-slate-800 truncate">${esc(item.name)}</p>
+                                                ${isDescTab ? `
+                                                    <div class="flex flex-wrap items-center gap-1.5 mt-1">
+                                                        <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-brand-50 text-brand-700">${esc(item.clasificacion || 'Sin clasificación')}</span>
+                                                        <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold ${item.tipo === 'ingreso' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">${item.tipo === 'ingreso' ? 'Ingreso' : 'Salida'}</span>
+                                                    </div>
+                                                ` : ''}
+                                            </div>
+                                            <div class="flex items-center gap-1 shrink-0">
+                                                <button onclick="openCatalogItemModal('${currentTab.key}', '${item.id}')" class="p-2 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50 transition" title="Editar">
+                                                    <i class="ph ph-pencil-simple text-base"></i>
+                                                </button>
+                                                <button onclick="deleteCatalogItem('${currentTab.key}', '${item.id}')" class="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Eliminar">
+                                                    <i class="ph ph-trash text-base"></i>
+                                                </button>
+                                            </div>
                                         </div>
-                                        <div class="flex items-center gap-1 shrink-0">
-                                            <button onclick="openCatalogItemModal('${currentTab.key}', '${item.id}')" class="p-2 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50 transition" title="Editar">
-                                                <i class="ph ph-pencil-simple text-base"></i>
-                                            </button>
-                                            <button onclick="deleteCatalogItem('${currentTab.key}', '${item.id}')" class="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Eliminar">
-                                                <i class="ph ph-trash text-base"></i>
-                                            </button>
-                                        </div>
-                                    </div>
-                                `).join('')}
+                                    `).join('')}
+                                </div>
                             </div>
                         `}
                     </div>
@@ -2663,6 +2730,76 @@
         }
     }
 
+    function checkCatalogDuplicateMatches(catalogKey, rawName, excludeItemId = null) {
+        const data = getData();
+        const list = data.catalogs[catalogKey] || [];
+        const normInput = normalizeCatalogName(rawName);
+        if (!normInput) {
+            return { exactMatch: null, similarMatches: [] };
+        }
+
+        const candidates = list.filter(x => x.id !== excludeItemId);
+        const exactMatch = candidates.find(x => normalizeCatalogName(x.name) === normInput) || null;
+        const similarMatches = candidates
+            .filter(x => {
+                const n = normalizeCatalogName(x.name);
+                return n !== normInput && (n.includes(normInput) || normInput.includes(n));
+            })
+            .slice(0, 5);
+
+        return { exactMatch, similarMatches };
+    }
+
+    function updateCatalogDuplicateFeedback(catalogKey, excludeItemId = null) {
+        const input = document.getElementById('cat-item-name');
+        const feedback = document.getElementById('cat-dup-feedback');
+        const submitBtn = document.getElementById('cat-item-submit');
+        if (!input || !feedback) return;
+
+        const { exactMatch, similarMatches } = checkCatalogDuplicateMatches(catalogKey, input.value, excludeItemId);
+
+        if (exactMatch) {
+            input.classList.remove('border-slate-200', 'focus:border-brand-500');
+            input.classList.add('border-rose-400', 'focus:border-rose-500', 'bg-rose-50/40');
+            feedback.innerHTML = `
+                <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2">
+                    <i class="ph ph-warning-circle text-base shrink-0 mt-0.5"></i>
+                    <div>
+                        <p class="font-bold">Ese nombre ya existe en este catálogo.</p>
+                        <p class="text-[11px] mt-0.5">Registro encontrado: <b>${esc(exactMatch.name)}</b>. No se puede guardar duplicado.</p>
+                    </div>
+                </div>
+            `;
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            }
+            return;
+        }
+
+        input.classList.remove('border-rose-400', 'focus:border-rose-500', 'bg-rose-50/40');
+        input.classList.add('border-slate-200', 'focus:border-brand-500');
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+        }
+
+        if (similarMatches.length > 0) {
+            feedback.innerHTML = `
+                <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs space-y-1">
+                    <p class="font-bold flex items-center gap-1.5">
+                        <i class="ph ph-info text-base"></i> Coincidencias parecidas ya guardadas:
+                    </p>
+                    <div class="flex flex-wrap gap-1.5">
+                        ${similarMatches.map(m => `<span class="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-[11px] font-semibold">${esc(m.name)}</span>`).join('')}
+                    </div>
+                </div>
+            `;
+        } else {
+            feedback.innerHTML = '';
+        }
+    }
+
     function renderCatalogItemModalInner(catalogKey, itemId = null) {
         const data = getData();
         const item = itemId ? data.catalogs[catalogKey].find(x => x.id === itemId) : null;
@@ -2674,7 +2811,9 @@
                 <div>
                     <label class="block text-xs font-semibold text-slate-600 mb-1">Nombre *</label>
                     <input type="text" id="cat-item-name" required value="${esc(item ? item.name : '')}" placeholder="Escribe el nombre..."
-                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none">
+                        oninput="updateCatalogDuplicateFeedback('${catalogKey}', ${itemId ? `'${itemId}'` : 'null'})"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none transition">
+                    <div id="cat-dup-feedback" class="mt-2"></div>
                 </div>
                 ${isDesc ? `
                     <div>
@@ -2694,16 +2833,24 @@
                 ` : ''}
                 <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
                     <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
-                    <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">${item ? 'Guardar Cambios' : 'Agregar'}</button>
+                    <button type="submit" id="cat-item-submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700">${item ? 'Guardar Cambios' : 'Agregar'}</button>
                 </div>
             </form>
         `;
         openModal(item ? 'Editar Elemento de Catálogo' : 'Agregar a Catálogo', html, 'max-w-md');
+        updateCatalogDuplicateFeedback(catalogKey, itemId);
 
         document.getElementById('catalog-item-form').onsubmit = async (e) => {
             e.preventDefault();
             const newName = document.getElementById('cat-item-name').value.trim();
             if (!newName) return;
+
+            const { exactMatch } = checkCatalogDuplicateMatches(catalogKey, newName, itemId);
+            if (exactMatch) {
+                updateCatalogDuplicateFeedback(catalogKey, itemId);
+                showToast(`"${exactMatch.name}" ya existe en este catálogo.`, 'warning');
+                return;
+            }
 
             if (item) {
                 const oldName = item.name;
@@ -3592,9 +3739,9 @@
                         </div>
                     </div>
 
-                    <div class="overflow-x-auto">
+                    <div class="overflow-x-auto overflow-y-auto max-h-96">
                         <table class="w-full text-sm text-left">
-                            <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-100">
+                            <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-5 py-3.5">Fecha de Registro</th>
                                     <th class="px-5 py-3.5">Fecha de Pago</th>
@@ -4293,9 +4440,9 @@
 
                 <!-- Tabla de Inventario -->
                 <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
-                    <div class="overflow-x-auto">
+                    <div class="overflow-x-auto overflow-y-auto max-h-96">
                         <table class="w-full text-sm text-left">
-                            <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-100">
+                            <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-5 py-3.5">Artículo</th>
                                     <th class="px-5 py-3.5 text-right">Existencia Actual</th>
@@ -5588,6 +5735,173 @@
         return p;
     }
 
+    function ensureCardPaymentMarkers(data) {
+        if (!data.cardPaymentMarkers || typeof data.cardPaymentMarkers !== 'object') {
+            data.cardPaymentMarkers = {};
+        }
+    }
+
+    function getCardMarkerKey(cardNameOrId) {
+        return String(cardNameOrId || '').trim().toLowerCase();
+    }
+
+    function getCardPaidMarker(data, periodId, card) {
+        ensureCardPaymentMarkers(data);
+        const perMap = data.cardPaymentMarkers[periodId];
+        if (!perMap || typeof perMap !== 'object') return null;
+
+        const byId = card && card.id ? perMap[String(card.id).trim().toLowerCase()] : null;
+        if (byId && byId.paid) return byId;
+
+        const byName = card && card.name ? perMap[getCardMarkerKey(card.name)] : null;
+        if (byName && byName.paid) return byName;
+
+        return null;
+    }
+
+    function injectCardPayMarkersIntoBannerHtml(bannerHtml, data, period, cardSummaries) {
+        if (!bannerHtml || !Array.isArray(cardSummaries) || cardSummaries.length === 0) {
+            return bannerHtml;
+        }
+
+        const host = document.createElement('div');
+        host.innerHTML = bannerHtml;
+
+        const cards = cardSummaries.map(c => ({
+            ...c,
+            _keyName: getCardMarkerKey(c.name),
+            _keyId: getCardMarkerKey(c.id),
+            _marker: getCardPaidMarker(data, period.id, c)
+        }));
+
+        const matchedCardIds = new Set();
+        const candidates = Array.from(host.querySelectorAll('div, article, section, li'));
+
+        const leafCards = candidates.filter(el => {
+            const text = (el.textContent || '').trim().toLowerCase();
+            if (!text || text.length > 600) return false;
+            const hasMatchingCard = cards.some(c => c._keyName && text.includes(c._keyName));
+            if (!hasMatchingCard) return false;
+            const hasNestedCard = Array.from(el.querySelectorAll('div, article, section, li')).some(child => {
+                const cText = (child.textContent || '').trim().toLowerCase();
+                return cards.some(c => c._keyName && cText.includes(c._keyName));
+            });
+            return !hasNestedCard;
+        });
+
+        leafCards.forEach(el => {
+            const text = (el.textContent || '').trim().toLowerCase();
+            const card = cards.find(c => !matchedCardIds.has(c._keyId || c._keyName) && c._keyName && text.includes(c._keyName));
+            if (!card) return;
+            matchedCardIds.add(card._keyId || card._keyName);
+
+            const isPaid = Boolean(card._marker && card._marker.paid);
+            const markerKey = esc(card._keyId || card._keyName);
+            const cardLabel = esc(card.name || 'Tarjeta');
+
+            const bar = document.createElement('div');
+            bar.className = 'mt-3 pt-2.5 border-t border-slate-200/80 flex items-center justify-between gap-2 flex-wrap';
+            bar.innerHTML = `
+                <span class="inline-flex items-center gap-1.5 text-[11px] font-bold ${isPaid ? 'text-emerald-700' : 'text-slate-500'}">
+                    <i class="ph-fill ${isPaid ? 'ph-check-circle text-emerald-600' : 'ph-clock text-amber-500'}"></i>
+                    ${isPaid ? `Pagado${card._marker.date ? ` (${formatDateDisplay(card._marker.date)})` : ''} · Guía visual` : 'Pendiente de marcar como pagada'}
+                </span>
+                <button type="button"
+                    onclick="toggleCardPaymentMarker('${markerKey}', '${cardLabel}')"
+                    class="px-3 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1 ${
+                        isPaid
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300 hover:bg-amber-100 hover:text-amber-900 hover:border-amber-300'
+                            : 'bg-purple-600 text-white hover:bg-purple-700 shadow-sm'
+                    }"
+                    title="${isPaid ? 'Requiere contraseña para volver a Pagar tarjeta' : 'Marcar tarjeta como pagada (solo guía visual)'}">
+                    <i class="ph ${isPaid ? 'ph-lock-key' : 'ph-check-circle'}"></i>
+                    <span>${isPaid ? 'Pagado' : 'Pagar tarjeta'}</span>
+                </button>
+            `;
+            el.appendChild(bar);
+        });
+
+        // Respaldo si la estructura del banner no coincidió con el selector anterior
+        const missingCards = cards.filter(c => !matchedCardIds.has(c._keyId || c._keyName));
+        if (missingCards.length > 0) {
+            const fallback = document.createElement('div');
+            fallback.className = 'mt-3 pt-3 border-t border-slate-200/80 flex flex-wrap items-center gap-2';
+            fallback.innerHTML = missingCards.map(c => {
+                const isPaid = Boolean(c._marker && c._marker.paid);
+                const markerKey = esc(c._keyId || c._keyName);
+                return `
+                    <button type="button"
+                        onclick="toggleCardPaymentMarker('${markerKey}', '${esc(c.name)}')"
+                        class="px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                            isPaid
+                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300 hover:bg-amber-100 hover:text-amber-900'
+                                : 'bg-purple-600 text-white hover:bg-purple-700'
+                        }">
+                        <i class="ph ${isPaid ? 'ph-lock-key' : 'ph-check-circle'}"></i>
+                        <span>${esc(c.name)}: ${isPaid ? 'Pagado' : 'Pagar tarjeta'}</span>
+                    </button>
+                `;
+            }).join('');
+            host.appendChild(fallback);
+        }
+
+        return host.innerHTML;
+    }
+
+    function toggleCardPaymentMarker(markerKey, cardName) {
+        const data = getData();
+        ensureCardPaymentMarkers(data);
+        const period = getActivePeriod();
+        if (!period) return;
+
+        const cleanKey = getCardMarkerKey(markerKey || cardName);
+        if (!cleanKey) return;
+
+        if (!data.cardPaymentMarkers[period.id] || typeof data.cardPaymentMarkers[period.id] !== 'object') {
+            data.cardPaymentMarkers[period.id] = {};
+        }
+
+        const current = data.cardPaymentMarkers[period.id][cleanKey];
+        const isCurrentlyPaid = Boolean(current && current.paid);
+
+        const applyMarkerChange = async (nextPaid) => {
+            const freshData = getData();
+            ensureCardPaymentMarkers(freshData);
+            if (!freshData.cardPaymentMarkers[period.id] || typeof freshData.cardPaymentMarkers[period.id] !== 'object') {
+                freshData.cardPaymentMarkers[period.id] = {};
+            }
+
+            if (nextPaid) {
+                const user = typeof getCurrentUser === 'function' ? getCurrentUser() : null;
+                freshData.cardPaymentMarkers[period.id][cleanKey] = {
+                    paid: true,
+                    cardName: cardName || markerKey,
+                    date: todayStr(),
+                    user: user ? user.username : 'Usuario'
+                };
+                logActivity('Ingresos y Salidas', 'ESTADO', `Marcó tarjeta "${cardName || markerKey}" como Pagado (guía visual en ${period.name})`);
+                await persistState();
+                showToast(`Tarjeta "${cardName || markerKey}" marcada como Pagado (guía visual).`, 'success');
+            } else {
+                delete freshData.cardPaymentMarkers[period.id][cleanKey];
+                logActivity('Ingresos y Salidas', 'ESTADO', `Revirtió tarjeta "${cardName || markerKey}" a Pagar tarjeta (guía visual en ${period.name})`);
+                await persistState();
+                showToast(`Tarjeta "${cardName || markerKey}" vuelta a Pagar tarjeta.`, 'info');
+            }
+            renderCashflowModule();
+        };
+
+        if (isCurrentlyPaid) {
+            requireAuthAction(
+                'edit',
+                `Cambiar estado de tarjeta "${cardName || markerKey}" de Pagado a Pagar tarjeta`,
+                () => applyMarkerChange(false)
+            );
+        } else {
+            applyMarkerChange(true);
+        }
+    }
+
     function getCashflowCardSummaries(data, configuredCards) {
         const cashflow = Array.isArray(data.cashflowEntries) ? data.cashflowEntries : [];
         const invoices = Array.isArray(data.invoices) ? data.invoices : [];
@@ -5717,7 +6031,8 @@
                             tipoPago: `Tarjeta (${inst.tarjeta})`,
                             tarjetaNombre: inst.tarjeta || '',
                             estado: 'Pagado',
-                            fechaPago: cuota.fechaPagoReal
+                            fechaPago: cuota.fechaPagoReal,
+                            detalles: `Compra a cuotas: ${inst.articulo}. Cuota ${cuota.numero} de ${inst.numCuotas} pagada en tarjeta ${inst.tarjeta}.`
                         });
                     }
                 }
@@ -5823,7 +6138,27 @@
         };
     }
 
+    function isCardExitEntry(entry, invoices = []) {
+        if (!entry) return false;
+        if (entry.isAutoInstallment) return true;
+        const pagoLower = String(entry.tipoPago || '').toLowerCase();
+        if (pagoLower.includes('tarjeta') || Boolean(String(entry.tarjetaNombre || '').trim())) {
+            return true;
+        }
+        if (entry.invoiceId) {
+            const linkedInv = invoices.find(i => i.id === entry.invoiceId);
+            if (linkedInv && (
+                String(linkedInv.tipoPago || '').toLowerCase().includes('tarjeta') ||
+                Boolean(String(linkedInv.tarjetaNombre || '').trim())
+            )) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function getPeriodCashflowTotals(data, period) {
+        const invoices = Array.isArray(data.invoices) ? data.invoices : [];
         const ingresos = data.cashflowEntries
             .filter(e => e.type === 'ingreso' && e.date >= period.startDate && e.date <= period.endDate)
             .sort((a, b) => a.date.localeCompare(b.date));
@@ -5841,6 +6176,12 @@
 
         const totalIngresos = ingresos.reduce((s, e) => s + (Number(e.monto) || 0), 0);
         const totalSalidas = salidas.reduce((s, e) => s + (Number(e.monto) || 0), 0);
+        const totalSalidasTarjeta = +salidas
+            .filter(e => isCardExitEntry(e, invoices))
+            .reduce((s, e) => s + (Number(e.monto) || 0), 0)
+            .toFixed(2);
+        const totalSalidasEfectivo = +Math.max(0, totalSalidas - totalSalidasTarjeta).toFixed(2);
+
         const totalMetas = metasPeriodo.reduce((s, e) => s + (Number(e.monto) || 0), 0);
 
         const flujoNeto = +(totalIngresos - totalSalidas - totalMetas).toFixed(2);
@@ -5855,6 +6196,8 @@
             usagesPeriodo,
             totalIngresos,
             totalSalidas,
+            totalSalidasTarjeta,
+            totalSalidasEfectivo,
             totalMetas,
             flujoNeto,
             disponibilidadEfectivo
@@ -6065,7 +6408,7 @@
 
                     <div class="overflow-x-auto rounded-2xl border border-slate-800 max-h-96 overflow-y-auto">
                         <table class="w-full text-xs text-left">
-                            <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800 sticky top-0">
+                            <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-3.5 py-2.5">Fecha</th>
                                     <th class="px-3.5 py-2.5">Tipo</th>
@@ -6081,14 +6424,17 @@
                                 ${filtered.length === 0 ? `
                                     <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No hay movimientos que cumplan con los filtros seleccionados.</td></tr>
                                 ` : filtered.map(r => `
-                                    <tr class="hover:bg-slate-800/50">
+                                    <tr class="hover:bg-slate-800/50 cursor-pointer" onclick="openCashflowEntryDetailModal('${r._kind}', '${esc(r.id)}')">
                                         <td class="px-3.5 py-2.5 whitespace-nowrap text-slate-300">${formatDateDisplay(r.date)}</td>
                                         <td class="px-3.5 py-2.5 whitespace-nowrap">
                                             <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${r._kind === 'ingreso' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'}">
                                                 ${r._kind === 'ingreso' ? 'Ingreso' : 'Salida'}
                                             </span>
                                         </td>
-                                        <td class="px-3.5 py-2.5 font-semibold text-white">${esc(r.descripcion)}</td>
+                                        <td class="px-3.5 py-2.5 font-semibold text-white">
+                                            ${esc(r.descripcion)}
+                                            ${(r.detalles || '').trim() ? '<span class="ml-1.5 px-1.5 py-0.5 rounded text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-700 font-bold">Detalle</span>' : ''}
+                                        </td>
                                         <td class="px-3.5 py-2.5 text-slate-300">${esc(r.clasificacion)}</td>
                                         <td class="px-3.5 py-2.5 text-slate-300">${esc(r.tipoPago)}${r.tarjetaNombre ? ` · ${esc(r.tarjetaNombre)}` : ''}</td>
                                         <td class="px-3.5 py-2.5 whitespace-nowrap">
@@ -6295,7 +6641,7 @@
                     }).join('')}
                 </div>
 
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 max-h-80 overflow-y-auto pr-1">
                     ${groupedByPeriod.map(grp => `
                         <div class="bg-slate-900 rounded-xl border border-slate-800 p-3 space-y-1.5">
                             <div class="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
@@ -6330,18 +6676,135 @@
         `;
     }
 
+    function findCashflowEntryById(entryId, typeHint = null) {
+        const data = getData();
+        const manual = (data.cashflowEntries || []).find(e => e.id === entryId);
+        if (manual) return { entry: manual, kind: manual.type || typeHint || 'ingreso' };
+
+        const period = getActivePeriod();
+        if (period) {
+            const autoRows = getAutoInstallmentExitsForRange(period.startDate, period.endDate);
+            const autoMatch = autoRows.find(r => r.id === entryId);
+            if (autoMatch) return { entry: autoMatch, kind: 'salida' };
+        }
+
+        const allPeriods = data.periods || [];
+        for (const p of allPeriods) {
+            const autoRows = getAutoInstallmentExitsForRange(p.startDate, p.endDate);
+            const autoMatch = autoRows.find(r => r.id === entryId);
+            if (autoMatch) return { entry: autoMatch, kind: 'salida' };
+        }
+        return null;
+    }
+
+    function openCashflowEntryDetailModal(type, entryId) {
+        const found = findCashflowEntryById(entryId, type);
+        if (!found || !found.entry) {
+            showToast('No se encontró el detalle de este movimiento.', 'warning');
+            return;
+        }
+        const { entry, kind } = found;
+        const isIngreso = kind === 'ingreso';
+        const isPendiente = String(entry.estado || '').toLowerCase() === 'pendiente';
+        const hasDetails = Boolean(String(entry.detalles || '').trim());
+        const origenLabel = entry.isAutoInstallment
+            ? 'Automático (Cuota de Tarjeta)'
+            : entry.payrollId
+                ? 'Planilla de Empleados'
+                : entry.invoiceId
+                    ? 'Factura Enlazada'
+                    : 'Registro Manual';
+
+        const canEditDirect = !entry.isAutoInstallment && !entry.payrollId;
+
+        const html = `
+            <div class="space-y-4">
+                <div class="rounded-2xl p-4 border flex items-center justify-between gap-3 ${isIngreso ? 'bg-emerald-50 border-emerald-200' : 'bg-rose-50 border-rose-200'}">
+                    <div>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${isIngreso ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}">
+                            ${isIngreso ? 'Ingreso' : 'Salida'}
+                        </span>
+                        <h4 class="text-base font-extrabold text-slate-900 mt-1.5">${esc(entry.descripcion || 'Sin descripción')}</h4>
+                        <p class="text-[11px] text-slate-600 mt-0.5">Origen: <b>${esc(origenLabel)}</b></p>
+                    </div>
+                    <div class="text-right shrink-0">
+                        <span class="text-[10px] font-bold uppercase text-slate-500 block">Monto</span>
+                        <strong class="text-2xl font-extrabold ${isIngreso ? 'text-emerald-700' : 'text-rose-700'}">${formatQ(entry.monto)}</strong>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <span class="text-[10px] font-bold uppercase text-slate-400 block">Fecha</span>
+                        <strong class="text-slate-800">${formatDateDisplay(entry.date)}</strong>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <span class="text-[10px] font-bold uppercase text-slate-400 block">Fecha de Pago</span>
+                        <strong class="text-slate-800">${formatDateDisplay(entry.fechaPago)}</strong>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <span class="text-[10px] font-bold uppercase text-slate-400 block">Estado</span>
+                        <span class="inline-block mt-0.5 px-2 py-0.5 rounded-md text-[10px] font-bold ${isPendiente ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
+                            ${esc(entry.estado || '—')}
+                        </span>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <span class="text-[10px] font-bold uppercase text-slate-400 block">Clasificación</span>
+                        <strong class="text-slate-800">${esc(entry.clasificacion || '—')}</strong>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 col-span-2">
+                        <span class="text-[10px] font-bold uppercase text-slate-400 block">Tipo de Pago / Tarjeta</span>
+                        <strong class="text-slate-800">
+                            ${esc(entry.tipoPago || '—')}${entry.tarjetaNombre ? ` · <span class="text-purple-700">${esc(entry.tarjetaNombre)}</span>` : ''}
+                        </strong>
+                    </div>
+                </div>
+
+                <div class="rounded-2xl border border-slate-200 bg-white p-4">
+                    <div class="flex items-center justify-between gap-2 mb-2">
+                        <h5 class="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                            <i class="ph ph-note-pencil text-brand-600 text-base"></i> Detalles del Movimiento
+                        </h5>
+                        ${hasDetails ? '<span class="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">Registrado</span>' : '<span class="text-[10px] text-slate-400">Sin notas</span>'}
+                    </div>
+                    ${hasDetails
+                        ? `<p class="text-sm text-slate-700 whitespace-pre-line leading-relaxed">${esc(entry.detalles)}</p>`
+                        : `<p class="text-xs text-slate-400 italic">No se agregaron detalles adicionales para este registro.</p>`
+                    }
+                </div>
+
+                <div class="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
+                    ${canEditDirect ? `
+                        <button type="button" onclick="closeModal(); openCashflowEntryModal('${kind}', '${esc(entry.id)}');"
+                            class="px-4 py-2 rounded-xl text-xs font-semibold text-brand-700 bg-brand-50 hover:bg-brand-100 flex items-center gap-1.5">
+                            <i class="ph ph-pencil-simple"></i> Editar Movimiento / Detalles
+                        </button>
+                    ` : ''}
+                    <button type="button" onclick="closeModal()"
+                        class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200">
+                        Cerrar
+                    </button>
+                </div>
+            </div>
+        `;
+
+        openModal(`Detalle de ${isIngreso ? 'Ingreso' : 'Salida'}`, html, 'max-w-lg');
+    }
+
     function renderCashflowModule() {
         const data = getData();
         ensureCapitalStructures(data);
+        ensureCardPaymentMarkers(data);
         const container = document.getElementById('module-content');
         const period = getActivePeriod();
         if (!period) return;
 
         const configuredCards = typeof getConfiguredInvoiceCards === 'function' ? getConfiguredInvoiceCards(data) : [];
         const cardSummaries = getCashflowCardSummaries(data, configuredCards);
-        const cardsBannerHtml = typeof buildConfiguredCardsBannerHtml === 'function'
+        const rawCardsBannerHtml = typeof buildConfiguredCardsBannerHtml === 'function'
             ? buildConfiguredCardsBannerHtml(cardSummaries)
             : '';
+        const cardsBannerHtml = injectCardPayMarkersIntoBannerHtml(rawCardsBannerHtml, data, period, cardSummaries);
 
         const totals = getPeriodCashflowTotals(data, period);
         const {
@@ -6353,6 +6816,8 @@
             usagesPeriodo,
             totalIngresos,
             totalSalidas,
+            totalSalidasTarjeta,
+            totalSalidasEfectivo,
             totalMetas,
             flujoNeto,
             disponibilidadEfectivo
@@ -6370,16 +6835,18 @@
             }
             return rows.map(r => {
                 const isPendiente = (r.estado || '').toLowerCase() === 'pendiente';
+                const hasDetails = Boolean(String(r.detalles || '').trim());
                 return `
                     <tr class="hover:bg-slate-50/80 ${r.isAutoInstallment ? 'bg-purple-50/30' : r.payrollId ? 'bg-indigo-50/30' : ''}">
-                        <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-600">${formatDateDisplay(r.date)}</td>
-                        <td class="px-3 py-2.5 text-xs font-semibold text-slate-800">
-                            ${esc(r.descripcion)}
+                        <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-600 cursor-pointer" onclick="openCashflowEntryDetailModal('${type}', '${esc(r.id)}')">${formatDateDisplay(r.date)}</td>
+                        <td class="px-3 py-2.5 text-xs font-semibold text-slate-800 cursor-pointer" onclick="openCashflowEntryDetailModal('${type}', '${esc(r.id)}')">
+                            <span class="hover:text-brand-700 hover:underline">${esc(r.descripcion)}</span>
+                            ${hasDetails ? '<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] bg-sky-100 text-sky-700 font-bold" title="Ver detalles">Detalle</span>' : ''}
                             ${r.isAutoInstallment ? '<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] bg-purple-100 text-purple-700 font-bold">Auto</span>' : ''}
                             ${r.payrollId ? '<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] bg-indigo-100 text-indigo-700 font-bold">Planilla</span>' : ''}
                         </td>
-                        <td class="px-3 py-2.5 text-xs text-slate-500">${esc(r.clasificacion)}</td>
-                        <td class="px-3 py-2.5 text-xs font-bold text-right whitespace-nowrap ${type === 'ingreso' ? 'text-emerald-700' : 'text-rose-700'}">${formatQ(r.monto)}</td>
+                        <td class="px-3 py-2.5 text-xs text-slate-500 cursor-pointer" onclick="openCashflowEntryDetailModal('${type}', '${esc(r.id)}')">${esc(r.clasificacion)}</td>
+                        <td class="px-3 py-2.5 text-xs font-bold text-right whitespace-nowrap cursor-pointer ${type === 'ingreso' ? 'text-emerald-700' : 'text-rose-700'}" onclick="openCashflowEntryDetailModal('${type}', '${esc(r.id)}')">${formatQ(r.monto)}</td>
                         <td class="px-3 py-2.5 text-xs text-slate-600">${esc(r.tipoPago)}${r.tarjetaNombre ? ` · <span class="font-semibold text-purple-700">${esc(r.tarjetaNombre)}</span>` : ''}</td>
                         <td class="px-3 py-2.5 text-xs">
                             ${r.isAutoInstallment ? `
@@ -6393,8 +6860,11 @@
                         </td>
                         <td class="px-3 py-2.5 text-xs whitespace-nowrap text-slate-600">${formatDateDisplay(r.fechaPago)}</td>
                         <td class="px-3 py-2.5 text-center whitespace-nowrap">
+                            <button onclick="openCashflowEntryDetailModal('${type}', '${esc(r.id)}')" class="p-1 rounded-lg ${hasDetails ? 'text-sky-600 bg-sky-50 hover:bg-sky-100' : 'text-slate-400 hover:text-sky-600 hover:bg-sky-50'}" title="Ver detalle completo">
+                                <i class="ph ph-eye"></i>
+                            </button>
                             ${r.isAutoInstallment ? `
-                                <span class="text-[10px] text-slate-400" title="Se gestiona desde Compras a Cuotas">Cuota</span>
+                                <span class="text-[10px] text-slate-400 ml-1" title="Se gestiona desde Compras a Cuotas">Cuota</span>
                             ` : r.payrollId ? `
                                 <button onclick="openEditPayrollModal('${r.payrollId}')" class="p-1 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50" title="Editar pago de planilla">
                                     <i class="ph ph-pencil-simple"></i>
@@ -6455,17 +6925,27 @@
                             Separado de capital (${formatQ(capMetrics.contributedInPeriod)} aportado / ${formatQ(capMetrics.usedInPeriod)} usado en periodo) · Efectivo total disponible: <b>${formatQ(disponibilidadEfectivo)}</b>
                         </p>
                     </div>
-                    <div class="flex flex-wrap items-center gap-4 sm:gap-5 bg-white/15 px-5 py-3 rounded-2xl backdrop-blur-sm text-xs">
+                    <div class="flex flex-wrap items-start gap-4 sm:gap-5 bg-white/15 px-5 py-3 rounded-2xl backdrop-blur-sm text-xs">
                         <div>
                             <span class="opacity-80 block">Ingresos</span>
                             <strong class="text-base">${formatQ(totalIngresos)}</strong>
                         </div>
-                        <div class="text-lg opacity-60">−</div>
+                        <div class="text-lg opacity-60 pt-0.5">−</div>
                         <div>
                             <span class="opacity-80 block">Salidas</span>
                             <strong class="text-base">${formatQ(totalSalidas)}</strong>
+                            <div class="mt-1 pt-1 border-t border-white/20 text-[10px] leading-tight space-y-0.5 opacity-95">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span>Tarjetas:</span>
+                                    <b class="whitespace-nowrap">${formatQ(totalSalidasTarjeta)}</b>
+                                </div>
+                                <div class="flex items-center justify-between gap-2">
+                                    <span>Efectivo:</span>
+                                    <b class="whitespace-nowrap">${formatQ(totalSalidasEfectivo)}</b>
+                                </div>
+                            </div>
                         </div>
-                        <div class="text-lg opacity-60">−</div>
+                        <div class="text-lg opacity-60 pt-0.5">−</div>
                         <div>
                             <span class="opacity-80 block">Metas</span>
                             <strong class="text-base">${formatQ(totalMetas)}</strong>
@@ -6494,9 +6974,9 @@
                                 <i class="ph ph-plus"></i> Agregar Ingreso
                             </button>
                         </div>
-                        <div class="overflow-x-auto flex-1">
+                        <div class="overflow-x-auto overflow-y-auto max-h-72 flex-1">
                             <table class="w-full text-left">
-                                <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100">
+                                <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                     <tr>
                                         <th class="px-3 py-2.5">Fecha</th>
                                         <th class="px-3 py-2.5">Descripción</th>
@@ -6532,9 +7012,9 @@
                                 <i class="ph ph-plus"></i> Agregar Salida
                             </button>
                         </div>
-                        <div class="overflow-x-auto flex-1">
+                        <div class="overflow-x-auto overflow-y-auto max-h-72 flex-1">
                             <table class="w-full text-left">
-                                <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100">
+                                <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                     <tr>
                                         <th class="px-3 py-2.5">Fecha</th>
                                         <th class="px-3 py-2.5">Descripción</th>
@@ -6574,9 +7054,9 @@
                             <i class="ph ph-arrow-square-out"></i> Gestionar Metas
                         </button>
                     </div>
-                    <div class="overflow-x-auto">
+                    <div class="overflow-x-auto overflow-y-auto max-h-72">
                         <table class="w-full text-left">
-                            <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100">
+                            <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-4 py-2.5">Fecha de Recolección</th>
                                     <th class="px-4 py-2.5">Proyecto / Meta</th>
@@ -6674,9 +7154,9 @@
 
                         <div class="space-y-2">
                             <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Aportes Registrados en el Periodo (${esc(period.name)})</h4>
-                            <div class="overflow-x-auto rounded-2xl border border-slate-800">
+                            <div class="overflow-x-auto overflow-y-auto max-h-72 rounded-2xl border border-slate-800">
                                 <table class="w-full text-left">
-                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                                         <tr>
                                             <th class="px-4 py-2.5">Fecha</th>
                                             <th class="px-4 py-2.5">Aportante / Rol</th>
@@ -6720,9 +7200,9 @@
 
                         <div class="space-y-2">
                             <h4 class="text-xs font-bold uppercase tracking-wider text-slate-200">Utilización del Fondo de Inversión en el Periodo (${esc(period.name)})</h4>
-                            <div class="overflow-x-auto rounded-2xl border border-slate-800">
+                            <div class="overflow-x-auto overflow-y-auto max-h-72 rounded-2xl border border-slate-800">
                                 <table class="w-full text-left">
-                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+                                    <thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                                         <tr>
                                             <th class="px-4 py-2.5">Fecha</th>
                                             <th class="px-4 py-2.5">Etiqueta / Qué se Compró o Gastó</th>
@@ -6817,9 +7297,9 @@
                             ${data.redemptions.length} cierre(s)
                         </span>
                     </div>
-                    <div class="overflow-x-auto">
+                    <div class="overflow-x-auto overflow-y-auto max-h-72">
                         <table class="w-full text-left">
-                            <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100">
+                            <thead class="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-100 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-4 py-3">Fecha de Cierre</th>
                                     <th class="px-4 py-3">Periodo Cerrado</th>
@@ -7545,7 +8025,7 @@
         const html = `
             <div class="space-y-3">
                 <p class="text-xs text-slate-500">Selecciona cualquier periodo guardado para consultar sus movimientos.</p>
-                <div class="space-y-2">
+                <div class="space-y-2 max-h-96 overflow-y-auto pr-1">
                     ${data.periods.map(p => {
                         const isActive = p.id === data.activePeriodId;
                         const isRed = Boolean(p.redeemed || (data.redemptions || []).some(r => r.periodId === p.id));
@@ -7686,6 +8166,13 @@
                     </div>
                 </div>
 
+                <!-- Apartado de Detalles -->
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Detalles / Notas del Movimiento (opcional)</label>
+                    <textarea id="cf-detalles" rows="3" placeholder="Ej. Desglose de productos, número de depósito, referencia, cliente o proveedor..."
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:border-brand-500 outline-none resize-y">${esc(entry ? (entry.detalles || '') : '')}</textarea>
+                </div>
+
                 <!-- Selector de Tarjeta Configurada (visible al elegir Tarjeta) -->
                 <div id="cf-card-selector-box" class="${isTarjetaInitial ? '' : 'hidden'} bg-purple-50 border border-purple-200 rounded-2xl p-3.5 space-y-2">
                     <div class="flex items-center justify-between gap-2">
@@ -7729,6 +8216,7 @@
             const isTarjeta = String(tipoPagoVal || '').toLowerCase().includes('tarjeta');
             const cardSel = document.getElementById('cf-tarjeta-nombre');
             const tarjetaNombre = (isTarjeta && cardSel) ? String(cardSel.value || '').trim() : '';
+            const detalles = document.getElementById('cf-detalles').value.trim();
 
             const obj = {
                 id: entry ? entry.id : uid(),
@@ -7740,7 +8228,8 @@
                 tipoPago: tipoPagoVal,
                 tarjetaNombre,
                 estado: document.getElementById('cf-estado').value,
-                fechaPago: document.getElementById('cf-fecha-pago').value
+                fechaPago: document.getElementById('cf-fecha-pago').value,
+                detalles
             };
 
             if (entry) {
@@ -9079,7 +9568,7 @@
         });
     }
 
-    // =========================================================================
+// =========================================================================
     // 13B. MÓDULO 6: METAS Y PROYECCIONES (PROYECTOS Y RESERVA DE FONDOS)
     // =========================================================================
     function renderGoalsModule(smoothScroll = false) {
@@ -9254,7 +9743,7 @@
                             Aún no hay metas completadas al 100%. Cuando apartes el último aporte de una meta, aparecerá automáticamente aquí.
                         </div>
                     ` : `
-                        <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 overflow-y-auto max-h-96">
                             ${completedGoals.map(goal => {
                                 const realDates = goal.aportes.map(a => a.fechaReal).filter(Boolean).sort();
                                 const completedDate = realDates.length > 0 ? realDates[realDates.length - 1] : goal.fechaInicio;
@@ -10065,7 +10554,7 @@
         renderToolsModule();
     }
 
-    // =========================================================================
+// =========================================================================
     // 14B. MÓDULO 8: HISTORIAL (BITÁCORA DE AUDITORÍA POR USUARIO Y MÓDULO)
     // =========================================================================
     function renderHistoryModule() {
@@ -10147,9 +10636,9 @@
 
                 <!-- Tabla de Historial -->
                 <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
-                    <div class="overflow-x-auto">
+                    <div class="overflow-x-auto overflow-y-auto max-h-96">
                         <table class="w-full text-xs text-left">
-                            <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-100">
+                            <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-100 sticky top-0 z-10">
                                 <tr>
                                     <th class="px-4 py-3">Fecha y Hora</th>
                                     <th class="px-4 py-3">Usuario</th>
